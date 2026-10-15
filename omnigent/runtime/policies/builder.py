@@ -32,7 +32,7 @@ from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
-from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import ALWAYS_EVALUATED_TOOL_CALLS
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
@@ -512,9 +512,7 @@ def any_policies_apply(
     # The engine appends the approval guards (_required_approval_specs), so their
     # TOOL_CALL events must always reach it: never fast-path sys_add_policy
     # or the scheduled-task mutation tools.
-    if phase == Phase.TOOL_CALL and (
-        tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
-    ):
+    if phase == Phase.TOOL_CALL and tool_name in ALWAYS_EVALUATED_TOOL_CALLS:
         return True
     if spec.guardrails and spec.guardrails.policies:
         return True
