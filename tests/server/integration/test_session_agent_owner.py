@@ -25,7 +25,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server.helpers import build_agent_bundle, create_test_agent
+from tests.server.helpers import CapturingRunnerClient, build_agent_bundle, create_test_agent
 
 pytestmark = pytest.mark.asyncio
 
@@ -243,6 +243,51 @@ async def test_only_owner_can_change_codex_approval_mode(
     assert owner_update.json()["title"] == "Owner title"
     assert owner_update.json()["labels"]["omnigent.codex_native.approval_mode"] == "full-access"
     assert forwarded == [{"type": "codex_approval_mode_change", "approval_mode": "full-access"}]
+
+
+async def test_agent_changes_make_runners_recheck_policies(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner skipping policy checks must see guardrails a changed agent brings."""
+    runner = CapturingRunnerClient()
+    monkeypatch.setattr("omnigent.runtime._globals._runner_client", runner)
+
+    async def _rechecks() -> int:
+        for _ in range(100):
+            notices = [e for e in runner.posted if e["url"] == "/v1/policies/changed"]
+            if notices:
+                runner.posted.clear()
+                return len(notices)
+            await asyncio.sleep(0.01)
+        return 0
+
+    def _bundle(name: str, description: str) -> dict[str, tuple[str, bytes, str]]:
+        content = build_agent_bundle(name=name, description=description)
+        return {"bundle": ("agent.tar.gz", content, "application/gzip")}
+
+    headers = {"X-Forwarded-Email": ALICE}
+    agent = await create_test_agent(auth_client, name="guarded-agent", user=ALICE)
+    runner.posted.clear()
+    replaced = await auth_client.put(
+        f"/v1/sessions/{agent['_session_id']}/agent",
+        files=_bundle("guarded-agent", "v2"),
+        headers=headers,
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert await _rechecks() == 1
+
+    installed = await auth_client.post(
+        "/v1/agents", files=_bundle("installed-agent", "v1"), headers=headers
+    )
+    assert installed.status_code == 200, installed.text
+    assert await _rechecks() == 1
+    path = f"/v1/agents/{installed.json()['id']}"
+    edited = await auth_client.patch(path, json={"description": "v2"}, headers=headers)
+    assert edited.status_code == 200, edited.text
+    assert await _rechecks() == 1
+    removed = await auth_client.delete(path, headers=headers)
+    assert removed.status_code == 200, removed.text
+    assert await _rechecks() == 1
 
 
 async def test_shared_editor_cannot_update_bundle(auth_client: httpx.AsyncClient) -> None:

@@ -16681,3 +16681,41 @@ async def test_turn_opener_echo_survives_merged_and_queued_inputs(
     assert starts[0]["response"]["id"] == starts[1]["response"]["id"]
     if delivery == "queued":
         assert starts[-1]["response"]["id"] != starts[0]["response"]["id"]
+
+
+@pytest.mark.asyncio
+async def test_policy_and_agent_changes_drop_the_no_policies_hint() -> None:
+    """A pushed policy change or an agent-cache reset re-enables policy checks."""
+    from omnigent.runner import policy_proxy
+
+    session_id = "conv_no_policies_hint"
+    app = create_runner_app(
+        process_manager=_RecoveryFakeProcessManager(  # type: ignore[arg-type]
+            _RecoveryScriptedHarnessClient([])
+        ),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    def _arm() -> None:
+        epoch = policy_proxy.no_policies_hint_epoch(session_id)
+        policy_proxy.note_no_policies(session_id, 60, epoch)
+        assert policy_proxy.no_policies_apply(session_id)
+
+    async with _recovery_runner_client(app) as client:
+        _arm()
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "policies_changed"}
+        )
+        assert resp.status_code == 204
+        assert not policy_proxy.no_policies_apply(session_id)
+
+        _arm()
+        resp = await client.post(f"/v1/sessions/{session_id}/agent-cache/reset", json={})
+        assert resp.status_code == 200
+        assert not policy_proxy.no_policies_apply(session_id)
+
+        # A server-wide (default) policy change drops every session's report.
+        _arm()
+        resp = await client.post("/v1/policies/changed")
+        assert resp.status_code == 204
+        assert not policy_proxy.no_policies_apply(session_id)

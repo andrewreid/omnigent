@@ -18,6 +18,7 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -179,6 +180,18 @@ def create_default_policies_router(
     # this lock keeps that within the process.
     write_lock = asyncio.Lock()
 
+    async def _write_and_notify[T](write: Callable[[], T]) -> T:
+        """Run a policy write in a worker, then notify this replica's runners, even on cancel."""
+        from omnigent.server.routes._sessions.orchestration import (
+            _spawn_policies_changed_broadcast,
+        )
+
+        try:
+            async with write_lock:
+                return await to_thread_joined(write)
+        finally:
+            _spawn_policies_changed_broadcast()
+
     @router.post("/policies")
     async def create_policy(
         request: Request,
@@ -240,8 +253,7 @@ def create_default_policies_router(
             return created
 
         try:
-            async with write_lock:
-                policy = await to_thread_joined(_create)
+            policy = await _write_and_notify(_create)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Default policy with name '{body.name}' already exists",
@@ -392,8 +404,7 @@ def create_default_policies_router(
             return updated
 
         try:
-            async with write_lock:
-                policy = await to_thread_joined(_update)
+            policy = await _write_and_notify(_update)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Default policy with name '{body.name}' already exists",
@@ -432,8 +443,7 @@ def create_default_policies_router(
             store.delete_default(policy_id)
             invalidate_default_policy_specs_cache()
 
-        async with write_lock:
-            await to_thread_joined(_delete)
+        await _write_and_notify(_delete)
         _logger.info(
             "policies/delete: user=%s deleted policy_id=%s",
             user_id or "(single-user)",

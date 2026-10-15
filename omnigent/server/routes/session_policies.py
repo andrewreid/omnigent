@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -153,6 +154,16 @@ def create_session_policies_router(
     # this lock keeps that within the process.
     write_lock = asyncio.Lock()
 
+    async def _write_and_notify[T](session_id: str, write: Callable[[], T]) -> T:
+        """Run a policy write in a worker, then notify the session's runner, even on cancel."""
+        from omnigent.server.routes._sessions.orchestration import _spawn_policies_changed_forward
+
+        try:
+            async with write_lock:
+                return await to_thread_joined(write)
+        finally:
+            _spawn_policies_changed_forward(session_id)
+
     async def _require_session_exists(session_id: str) -> None:
         """Raise 404 if the session does not exist.
 
@@ -229,8 +240,7 @@ def create_session_policies_router(
             return created
 
         try:
-            async with write_lock:
-                policy = await to_thread_joined(_create)
+            policy = await _write_and_notify(session_id, _create)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Policy with name '{body.name}' already exists in this session",
@@ -397,8 +407,7 @@ def create_session_policies_router(
             return updated
 
         try:
-            async with write_lock:
-                policy = await to_thread_joined(_update)
+            policy = await _write_and_notify(session_id, _update)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Policy with name '{body.name}' already exists in this session",
@@ -445,8 +454,7 @@ def create_session_policies_router(
             store.delete(policy_id, session_id)
             invalidate_session_policy_specs_cache(session_id)
 
-        async with write_lock:
-            await to_thread_joined(_delete)
+        await _write_and_notify(session_id, _delete)
         _logger.info(
             "session_policies/delete: user=%s deleted policy_id=%s session_id=%s",
             user_id or "(single-user)",

@@ -26,6 +26,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+from tests.server.helpers import CapturingRunnerClient
 
 
 @pytest_asyncio.fixture()
@@ -320,6 +321,68 @@ async def test_delete_session_policy(client: httpx.AsyncClient, session_id: str)
     # Verify it's gone from the session policies
     get_resp = await client.get(f"/v1/sessions/{session_id}/policies/{pid}")
     assert get_resp.status_code == 404
+
+
+async def test_session_policy_changes_notify_the_runner(
+    client: httpx.AsyncClient, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Create, update and delete each tell the runner to re-check policies."""
+    runner = CapturingRunnerClient()
+    monkeypatch.setattr("omnigent.runtime._globals._runner_client", runner)
+
+    async def _notices() -> int:
+        await asyncio.sleep(0)
+        for _ in range(100):
+            notices = [e for e in runner.posted if e["json"] == {"type": "policies_changed"}]
+            if notices:
+                runner.posted.clear()
+                assert notices[0]["url"] == f"/v1/sessions/{session_id}/events"
+                return len(notices)
+            await asyncio.sleep(0.01)
+        return 0
+
+    pid = (
+        await client.post(f"/v1/sessions/{session_id}/policies", json=_policy_payload())
+    ).json()["id"]
+    assert await _notices() == 1
+    await client.patch(f"/v1/sessions/{session_id}/policies/{pid}", json={"enabled": False})
+    assert await _notices() == 1
+    await client.delete(f"/v1/sessions/{session_id}/policies/{pid}")
+    assert await _notices() == 1
+
+
+async def test_cancelled_policy_write_still_notifies_the_runner(
+    client: httpx.AsyncClient, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request cancelled while its write commits still ends the runner's skip window."""
+    runner = CapturingRunnerClient()
+    monkeypatch.setattr("omnigent.runtime._globals._runner_client", runner)
+    writing, release = threading.Event(), threading.Event()
+    real_create = SqlAlchemyPolicyStore.create
+
+    def _slow_create(self: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> Any:
+        writing.set()
+        assert release.wait(5)
+        return real_create(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "create", _slow_create)
+    request = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/policies", json=_policy_payload())
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 5)
+        request.cancel()
+        await asyncio.sleep(0)
+        assert runner.posted == [], "the runner must not re-check before the write commits"
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    for _ in range(100):
+        if runner.posted:
+            break
+        await asyncio.sleep(0.01)
+    assert [entry["json"] for entry in runner.posted] == [{"type": "policies_changed"}]
 
 
 # ── Telemetry ─────────────────────────────────────────────────────────

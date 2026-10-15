@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
@@ -35,6 +36,10 @@ RUNNER_MCP_EXECUTION_DETACHED_MESSAGE = "Runner MCP execution detached."
 
 class McpExecutionConflict(RuntimeError):
     """An operation id was retried with different execution parameters."""
+
+
+class RunnerToolRefused(RuntimeError):
+    """A built-in tool was refused before it ran; the message is safe for clients."""
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,15 @@ class McpExecutionRegistry:
         guard = self._operation_guards.get(operation)
         return guard is None or guard()
 
+    @contextmanager
+    def executing(self, session_id: str, operation_id: str) -> Iterator[None]:
+        """Attribute work in this context to an operation, so its admission guard applies."""
+        token = _executing_operation.set((session_id, operation_id))
+        try:
+            yield
+        finally:
+            _executing_operation.reset(token)
+
     async def execute(
         self,
         *,
@@ -138,11 +152,8 @@ class McpExecutionRegistry:
         else:
 
             async def _run() -> McpExecutionResult:
-                token = _executing_operation.set((session_id, operation_id))
-                try:
+                with self.executing(session_id, operation_id):
                     return await run()
-                finally:
-                    _executing_operation.reset(token)
 
             task = asyncio.create_task(
                 _run(),
