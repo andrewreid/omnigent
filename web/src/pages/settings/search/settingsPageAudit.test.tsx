@@ -467,32 +467,49 @@ function integrationScenario({
   github,
   databricks,
   claude,
+  chatgpt,
   ready,
   hides,
   states,
+  inlineActions,
 }: {
   scenario: string;
   github: Record<string, unknown> | null;
   databricks: Record<string, unknown> | null;
   claude: Record<string, unknown> | null;
+  chatgpt: Record<string, unknown> | null;
   ready: readonly Witness[];
   hides?: Readonly<Record<string, string>>;
   states: Readonly<Record<string, readonly string[]>>;
+  inlineActions?: readonly InlineAction[];
 }): SettingsAuditScenario {
   const answer = (url: string, body: Record<string, unknown> | null): SettingsRoute =>
     body ? { url, body } : { url, status: 500, body: {} };
   return {
     section: "integrations",
     scenario: `web › ${scenario}`,
-    info: { enabled_connections: ["github", "databricks", "claude", "mcp"] },
+    info: { enabled_connections: ["github", "databricks", "claude", "chatgpt", "mcp"] },
     routes: [
       answer("/v1/connections/github/status", github),
       answer("/v1/connections/databricks/status", databricks),
       answer("/v1/connections/claude/status", claude),
+      answer("/v1/connections/chatgpt/status", chatgpt),
+      {
+        method: "POST",
+        url: "/v1/connections/chatgpt/device/start",
+        body: {
+          user_code: "ABCD-1234",
+          verification_url: "https://auth.example.com/codex/device",
+          interval: 5,
+          expires_in: 900,
+          handle: "device-handle",
+        },
+      },
     ],
     ready,
     hides,
     states,
+    inlineActions,
   };
 }
 
@@ -746,6 +763,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       "github-connection": NO_CONNECTIONS,
       "databricks-connection": NO_CONNECTIONS,
       "claude-connection": NO_CONNECTIONS,
+      "chatgpt-connection": NO_CONNECTIONS,
     },
   },
   integrationScenario({
@@ -759,16 +777,28 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     },
     databricks: { enabled: true, connected: false, workspace_host: null, databricks_user: null },
     claude: { enabled: true, connected: false, token_hint: null },
+    chatgpt: { enabled: true, connected: false, needs_reconnect: false },
     ready: [
       "Connect GitHub to use your gh",
       "Connect a Databricks workspace to access",
       "paste the token so new sandboxes run Claude Code",
+      "Sign in with ChatGPT so new sandboxes run native Codex",
     ],
     states: {
       "github-connection": ["not connected", "install link"],
       "databricks-connection": ["not connected"],
       "claude-connection": ["not connected"],
+      "chatgpt-connection": ["not connected"],
     },
+    inlineActions: [
+      {
+        name: "a ChatGPT device-code sign-in",
+        open: () => userEvent.click(rowButton("chatgpt-connection", "Connect ChatGPT")),
+        witness: "Waiting for approval",
+        states: { "chatgpt-connection": ["signing in"] },
+        close: () => userEvent.click(rowButton("chatgpt-connection", "Cancel sign-in")),
+      },
+    ],
   }),
   integrationScenario({
     scenario: "connected",
@@ -780,15 +810,24 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       databricks_user: "alice@example.com",
     },
     claude: { enabled: true, connected: true, token_hint: "sk-ant-oat01-…a1b2" },
+    chatgpt: {
+      enabled: true,
+      connected: true,
+      needs_reconnect: false,
+      email: "alice@example.com",
+      plan_type: "pro",
+    },
     ready: [
       "Connected as alice.",
       "Connected to workspace.example.com as alice@example.com.",
       "Connected (sk-ant-oat01-…a1b2).",
+      "Connected as alice@example.com (pro).",
     ],
     states: {
       "github-connection": ["connected"],
       "databricks-connection": ["connected"],
       "claude-connection": ["connected"],
+      "chatgpt-connection": ["connected"],
     },
   }),
   integrationScenario({
@@ -796,10 +835,12 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     github: null,
     databricks: null,
     claude: null,
+    chatgpt: null,
     ready: [
       "GitHub status is unavailable.",
       "Databricks status is unavailable.",
       "Claude status is unavailable.",
+      "ChatGPT status is unavailable.",
     ],
     hides: {},
     states: {},
