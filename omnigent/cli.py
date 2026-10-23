@@ -5203,6 +5203,10 @@ def server(
 
     mcp_registry = build_mcp_registry_from_env(db_uri)
 
+    from omnigent.server.claude_subscription import build_claude_connection
+
+    claude_config, claude_store = build_claude_connection(db_uri)
+
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit
     # OMNIGENT_AUTH_PROVIDER=accounts), supply sensible defaults
@@ -5287,6 +5291,8 @@ def server(
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        claude_config=claude_config,
+        claude_store=claude_store,
         server_config=server_config,
     )
 

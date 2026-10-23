@@ -336,3 +336,27 @@ def test_build_app_mounts_mcp_registry_from_env(
 
     assert list(app.state.mcp_registry.services) == ["tracker"]
     assert "/v1/mcp-registry/services" in {route.path for route in app.routes}
+
+
+@pytest.mark.parametrize(
+    ("flag", "provider"),
+    [("OMNIGENT_CLAUDE_SUBSCRIPTION_CONNECT", "claude")],
+)
+def test_build_app_wires_subscription_connections(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag: str,
+    provider: str,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from omnigent.stores import credential_store
+
+    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda: MagicMock())
+    monkeypatch.setenv(flag, "1")
+
+    app = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+
+    assert getattr(app.state, f"{provider}_store") is not None
+    assert any(route.path.endswith(f"/connections/{provider}/status") for route in app.routes)

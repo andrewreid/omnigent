@@ -151,6 +151,7 @@ import {
   DELETE_WORKTREES_ON_ARCHIVE_ENTRY,
 } from "@/pages/settings/search/catalog/git";
 import {
+  CLAUDE_CONNECTION_ENTRY,
   DATABRICKS_CONNECTION_ENTRY,
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
@@ -196,6 +197,12 @@ import {
   fetchDatabricksStatus,
   type DatabricksConnectionStatus,
 } from "@/lib/databricksIntegration";
+import {
+  type ClaudeConnectionStatus,
+  disconnectClaude,
+  fetchClaudeStatus,
+  submitClaudeToken,
+} from "@/lib/claudeIntegration";
 import {
   getCurrentIsAdmin,
   getCurrentUserId,
@@ -1615,6 +1622,7 @@ function GithubMark({ className }: { className?: string }) {
 const CONNECTION_PANELS: Record<string, ComponentType> = {
   github: GithubIntegrationControl,
   databricks: DatabricksIntegrationControl,
+  claude: ClaudeIntegrationControl,
 };
 
 /**
@@ -1966,6 +1974,139 @@ function DatabricksIntegrationControl() {
                 onClick={() => beginDatabricksConnect(workspace.trim(), returnTo)}
               >
                 Connect Databricks
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </SettingsItem>
+  );
+}
+
+/**
+ * Connect / disconnect a Claude subscription. The user runs ``claude
+ * setup-token`` locally and pastes the token; new managed sandboxes then run
+ * Claude Code on their subscription. The token is never shown again — only a
+ * short hint.
+ */
+function ClaudeIntegrationControl() {
+  const [status, setStatus] = useState<ClaudeConnectionStatus | null | "loading">("loading");
+  const [busy, setBusy] = useState(false);
+  const [token, setToken] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await fetchClaudeStatus());
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const onSave = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const rejection = await submitClaudeToken(token);
+      if (rejection === null) {
+        setToken("");
+        await refresh();
+      } else {
+        setError(rejection);
+      }
+    } catch {
+      setError("Couldn't reach the server to save the token. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }, [token, refresh]);
+
+  const onDisconnect = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await disconnectClaude();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't disconnect Claude.");
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }, [refresh]);
+
+  if (status !== "loading" && status !== null && !status.enabled) {
+    return null;
+  }
+  if (status === "loading" || status === null) {
+    return (
+      <SettingsItem entry={CLAUDE_CONNECTION_ENTRY}>
+        <SettingsEntryLabel entry={CLAUDE_CONNECTION_ENTRY} labelClassName="text-sm" />
+        <p className="text-sm text-muted-foreground">
+          {status === "loading" ? "Checking…" : "Claude status is unavailable."}
+        </p>
+      </SettingsItem>
+    );
+  }
+
+  return (
+    <SettingsItem entry={CLAUDE_CONNECTION_ENTRY} className="flex flex-col gap-4">
+      {error !== null && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          {error}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <SettingsEntryLabel
+          entry={CLAUDE_CONNECTION_ENTRY}
+          labelClassName="text-sm"
+          className="flex-1"
+          description={
+            status.connected
+              ? `Connected (${status.token_hint ?? "token stored"}). New sandboxes run Claude Code on your subscription; disconnecting doesn't remove it from sandboxes already running.`
+              : CLAUDE_CONNECTION_ENTRY.description
+          }
+        />
+        <div className="flex shrink-0 items-center gap-2">
+          {status.connected ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(CLAUDE_CONNECTION_ENTRY, "disconnect")}
+              disabled={busy}
+              data-testid="claude-disconnect"
+              onClick={() => void onDisconnect()}
+            >
+              Disconnect
+            </Button>
+          ) : (
+            <>
+              <Input
+                type="password"
+                autoComplete="off"
+                {...settingsControlProps(CLAUDE_CONNECTION_ENTRY, "token")}
+                placeholder="sk-ant-oat01-…"
+                className="h-9 w-64"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                data-testid="claude-token"
+              />
+              <Button
+                size="sm"
+                className="h-9"
+                {...settingsControlProps(CLAUDE_CONNECTION_ENTRY, "save")}
+                disabled={busy || token.trim() === ""}
+                data-testid="claude-connect"
+                onClick={() => void onSave()}
+              >
+                Save token
               </Button>
             </>
           )}
