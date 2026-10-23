@@ -340,7 +340,10 @@ def test_build_app_mounts_mcp_registry_from_env(
 
 @pytest.mark.parametrize(
     ("flag", "provider"),
-    [("OMNIGENT_CLAUDE_SUBSCRIPTION_CONNECT", "claude")],
+    [
+        ("OMNIGENT_CLAUDE_SUBSCRIPTION_CONNECT", "claude"),
+        ("OMNIGENT_CHATGPT_SUBSCRIPTION_CONNECT", "chatgpt"),
+    ],
 )
 def test_build_app_wires_subscription_connections(
     _entrypoint_env: None,

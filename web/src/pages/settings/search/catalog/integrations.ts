@@ -61,8 +61,31 @@ export const CLAUDE_CONNECTION_ENTRY = settingsEntry({
   },
 });
 
+export const CHATGPT_CONNECTION_ENTRY = settingsEntry({
+  id: "chatgpt-connection",
+  available: (availability) => availability.integrationProviders.chatgpt,
+  section: "integrations",
+  label: "ChatGPT subscription",
+  description:
+    "Sign in with ChatGPT so new sandboxes run native Codex sessions on your subscription. Device code sign-in must be enabled in ChatGPT → Settings → Security.",
+  keywords: ["chatgpt", "openai", "codex", "subscription", "device code", "sandbox"],
+  parts: {
+    connect: "Connect ChatGPT",
+    disconnect: "Disconnect",
+    cancel: "Cancel sign-in",
+    verificationPage: "ChatGPT device sign-in page",
+  },
+  presence: {
+    connect: { states: ["not connected"] },
+    disconnect: { states: ["connected"] },
+    cancel: { states: ["signing in"] },
+    verificationPage: { states: ["signing in"] },
+  },
+});
+
 export const INTEGRATION_SETTINGS = [
   GITHUB_CONNECTION_ENTRY,
   DATABRICKS_CONNECTION_ENTRY,
   CLAUDE_CONNECTION_ENTRY,
+  CHATGPT_CONNECTION_ENTRY,
 ] as const;
