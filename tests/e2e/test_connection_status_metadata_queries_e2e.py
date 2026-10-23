@@ -69,6 +69,7 @@ def test_connection_status_reads_metadata_and_preserves_disconnect(tmp_path: Pat
             "enabled": True,
             "connected": True,
             "connected_at": 123,
+            "needs_reconnect": False,
             "login": "owner",
             "scopes": "repo",
             "install_url": None,

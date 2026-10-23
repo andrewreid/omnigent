@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 
+import httpx
 import pytest
 
+from omnigent.connections.refresh import RefreshNotRotated
 from omnigent.server.databricks_app import (
     DatabricksAppError,
     DatabricksConfig,
@@ -15,6 +17,7 @@ from omnigent.server.databricks_app import (
     normalize_workspace_host,
     token_set_from_payload,
 )
+from omnigent.server.databricks_app_client import DatabricksAppClient
 
 
 def _config() -> DatabricksConfig:
@@ -160,3 +163,12 @@ def test_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg is not None
     assert cfg.redirect_uri == "https://omni.example/v1/connections/databricks/callback"
     assert cfg.scopes == "all-apis offline_access"
+
+
+@pytest.mark.parametrize("error", ["slow_down", {"code": "rate_limited"}])
+async def test_explicit_error_on_refresh_is_a_refusal(error: object) -> None:
+    transport = httpx.MockTransport(lambda _request: httpx.Response(429, json={"error": error}))
+    client = DatabricksAppClient(_config(), transport=transport)
+
+    with pytest.raises(RefreshNotRotated):
+        await client.refresh_token("https://workspace.example.com", "old")
