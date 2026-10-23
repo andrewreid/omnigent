@@ -61,7 +61,7 @@ const SHOWN: SettingsAvailability = {
   accountsEnabled: true,
   archiveWorktreeCleanup: true,
   mcpServices: true,
-  integrationProviders: { github: true, databricks: true, claude: true },
+  integrationProviders: { github: true, databricks: true, claude: true, chatgpt: true },
   projectKanban: true,
   sessionTitleInstructions: true,
   proactiveAgent: true,
@@ -80,7 +80,7 @@ const HIDDEN: SettingsAvailability = {
   accountsEnabled: false,
   archiveWorktreeCleanup: false,
   mcpServices: false,
-  integrationProviders: { github: false, databricks: false, claude: false },
+  integrationProviders: { github: false, databricks: false, claude: false, chatgpt: false },
   projectKanban: false,
   sessionTitleInstructions: false,
   proactiveAgent: false,
@@ -395,7 +395,7 @@ describe("the catalog's harness rows", () => {
   ] as const;
   const shown = {
     ...SHOWN,
-    integrationProviders: { github: true, databricks: true, claude: true },
+    integrationProviders: { github: true, databricks: true, claude: true, chatgpt: true },
   };
   const catalogTargets = settingsSearchTargets(SETTINGS_ENTRIES, ALL_SECTIONS, shown);
   const looks = (target: { label: string; place: string }) => `${target.label} — ${target.place}`;

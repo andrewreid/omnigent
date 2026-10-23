@@ -428,7 +428,10 @@ def test_build_app_fails_loud_on_invalid_memory_config(
 
 @pytest.mark.parametrize(
     ("flag", "provider"),
-    [("OMNIGENT_CLAUDE_SUBSCRIPTION_CONNECT", "claude")],
+    [
+        ("OMNIGENT_CLAUDE_SUBSCRIPTION_CONNECT", "claude"),
+        ("OMNIGENT_CHATGPT_SUBSCRIPTION_CONNECT", "chatgpt"),
+    ],
 )
 def test_build_app_wires_subscription_connections(
     _entrypoint_env: None,
