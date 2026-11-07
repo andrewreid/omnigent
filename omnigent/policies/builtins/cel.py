@@ -100,6 +100,7 @@ from omnigent.policies.schema import (
     PolicyCallable,
     PolicyEvent,
     PolicyResponse,
+    acts_on,
     is_reserved_state_key,
     request_user_text,
 )
@@ -364,7 +365,8 @@ def cel_policy(
             out["state_updates"] = state_updates  # type: ignore[typeddict-item]
         return out
 
-    return evaluate
+    phases = _phases_with_effect(expression)
+    return evaluate if phases is None else acts_on(*phases)(evaluate)
 
 
 @functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)
@@ -609,6 +611,190 @@ def _dry_run(expression: str, budget: _ValidationBudget, bundle_limited: bool) -
                 "or has(event.session_state.count)."
             )
     return None
+
+
+# Parser rules that wrap a single child; the phase analysis looks through them.
+_WRAPPER_RULES = frozenset(
+    {
+        "expr",
+        "conditionalor",
+        "conditionaland",
+        "relation",
+        "addition",
+        "multiplication",
+        "unary",
+        "member",
+        "primary",
+        "paren_expr",
+    }
+)
+
+# Rules and calls whose failures celpy returns as error values instead of raising.
+# Macros, arithmetic and map literals are absent: some of their failures raise.
+_CONTAINED_RULES = _WRAPPER_RULES | {
+    "exprlist",
+    "ident",
+    "list_lit",
+    "member_dot",
+    "member_index",
+    "relation_eq",
+    "relation_ge",
+    "relation_gt",
+    "relation_in",
+    "relation_le",
+    "relation_lt",
+    "relation_ne",
+    "unary_neg",
+    "unary_not",
+} - {"addition", "multiplication"}
+_CONTAINED_METHODS = frozenset({"contains", "endsWith", "matches", "size", "startsWith"})
+_CONTAINED_FUNCTIONS = frozenset({"has", "size"})
+_CONTAINED_LITERALS = frozenset({"BOOL_LIT", "FLOAT_LIT", "INT_LIT", "NULL_LIT", "STRING_LIT"})
+
+# A value the phase analysis cannot know without the rest of the event.
+_UNKNOWN = object()
+
+
+@functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)
+def _phases_with_effect(expression: str) -> frozenset[Phase] | None:
+    """
+    Return the phases on which an expression might return a decision.
+
+    An expression abstains on a phase when, with ``event.type`` fixed to that
+    phase, it is known to yield something other than a map, such as the
+    ``null`` branch of ``event.type == "tool_call" && ... ? {...} : null``.
+    Anything the analysis cannot follow, or that might err (errors deny),
+    counts as a possible decision.
+
+    :param expression: A CEL source that :func:`_compile` accepts.
+    :returns: The phases left, or ``None`` when no phase can be ruled out.
+    """
+    ast = _compile(expression).ast
+    phases = frozenset(phase for phase in Phase if _static_value(ast, phase.value) is _UNKNOWN)
+    return None if phases == frozenset(Phase) else phases
+
+
+def _static_value(node: object, event_type: str) -> object:
+    """
+    Evaluate the part of a CEL parse tree that depends only on ``event.type``.
+
+    :param node: A ``lark`` tree node or token from the CEL parser.
+    :param event_type: The value of ``event.type``, e.g. ``"tool_result"``.
+    :returns: A ``str``, ``bool``, ``None`` (CEL ``null``) or ``list`` the node
+        evaluates to whatever the rest of the event holds, else ``_UNKNOWN``.
+        A node whose evaluation may err is ``_UNKNOWN``: errors deny.
+    """
+    while (
+        getattr(node, "data", None) in _WRAPPER_RULES and len(getattr(node, "children", ())) == 1
+    ):
+        node = node.children[0]  # type: ignore[attr-defined]
+    kind = getattr(node, "data", None)
+    children: list[object] = list(getattr(node, "children", ()))
+    if kind == "literal" and len(children) == 1:
+        return _literal_value(children[0])
+    if kind == "member_dot" and len(children) == 2:
+        target = children[0]
+        while getattr(target, "data", None) in _WRAPPER_RULES and len(target.children) == 1:  # type: ignore[attr-defined]
+            target = target.children[0]  # type: ignore[attr-defined]
+        is_event = getattr(target, "data", None) == "ident" and [
+            str(child)
+            for child in target.children  # type: ignore[attr-defined]
+        ] == ["event"]
+        return event_type if is_event and str(children[1]) == "type" else _UNKNOWN
+    if kind == "expr" and len(children) == 3:
+        condition = _static_value(children[0], event_type)
+        # An unknown condition may err, and an evaluation error denies.
+        if not isinstance(condition, bool):
+            return _UNKNOWN
+        return _static_value(children[1] if condition else children[2], event_type)
+    if kind in ("conditionalor", "conditionaland") and len(children) == 2:
+        # CEL's && and || absorb an error value (false && x is false), but celpy
+        # evaluates both operands, so one that raises still denies.
+        absorbing = kind == "conditionalor"
+        operands = [_static_value(child, event_type) for child in children]
+        if any(operand is absorbing for operand in operands):
+            contained = all(
+                operand is not _UNKNOWN or _errors_stay_values(child)
+                for operand, child in zip(operands, children, strict=True)
+            )
+            return absorbing if contained else _UNKNOWN
+        if all(operand is (not absorbing) for operand in operands):
+            return not absorbing
+        return _UNKNOWN
+    if kind == "unary" and len(children) >= 2:
+        operators = children[:-1]
+        if not all(getattr(op, "data", None) == "unary_not" for op in operators):
+            return _UNKNOWN
+        operand = _static_value(children[-1], event_type)
+        if not isinstance(operand, bool):
+            return _UNKNOWN
+        return operand if len(operators) % 2 == 0 else not operand
+    if kind == "relation" and len(children) == 2:
+        operator = children[0]
+        operator_kind = getattr(operator, "data", None)
+        if len(getattr(operator, "children", ())) != 1:
+            return _UNKNOWN
+        left = _static_value(operator.children[0], event_type)  # type: ignore[attr-defined]
+        right = _static_value(children[1], event_type)
+        if operator_kind == "relation_in" and isinstance(left, str) and isinstance(right, list):
+            return left in right
+        if isinstance(left, str) and isinstance(right, str):
+            if operator_kind == "relation_eq":
+                return left == right
+            if operator_kind == "relation_ne":
+                return left != right
+        return _UNKNOWN
+    if kind == "list_lit":
+        items = [
+            _static_value(item, event_type)
+            for exprlist in children
+            for item in getattr(exprlist, "children", ())
+        ]
+        return items if all(isinstance(item, str) for item in items) else _UNKNOWN
+    return _UNKNOWN
+
+
+def _errors_stay_values(node: object) -> bool:
+    """
+    Whether evaluating *node* can fail only by returning a ``CELEvalError``.
+
+    :param node: A ``lark`` tree node or token from the CEL parser.
+    :returns: ``False`` for anything that might raise instead.
+    """
+    kind = getattr(node, "data", None)
+    children: list[object] = list(getattr(node, "children", ()))
+    if kind is None:
+        return True
+    if kind == "literal":
+        return getattr(children[0], "type", None) in _CONTAINED_LITERALS
+    if kind == "member_dot_arg":
+        allowed = len(children) >= 2 and str(children[1]) in _CONTAINED_METHODS
+    elif kind == "ident_arg":
+        allowed = len(children) == 2 and str(children[0]) in _CONTAINED_FUNCTIONS
+    else:
+        # Wrappers of one child, whatever the rule, only pass its value on.
+        allowed = kind in _CONTAINED_RULES or (kind in _WRAPPER_RULES and len(children) == 1)
+    return allowed and all(_errors_stay_values(child) for child in children)
+
+
+def _literal_value(token: object) -> object:
+    """
+    Return a plain ``null``, ``bool`` or escape-free string literal's value.
+
+    :param token: The literal's ``lark`` token, e.g. ``'"tool_call"'``.
+    :returns: The value, or ``_UNKNOWN`` for other literals.
+    """
+    kind = getattr(token, "type", None)
+    text = str(token)
+    if kind == "NULL_LIT":
+        return None
+    if kind == "BOOL_LIT":
+        return text == "true"
+    if kind == "STRING_LIT" and len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+        body = text[1:-1]
+        if text[0] not in body and "\\" not in body:
+            return body
+    return _UNKNOWN
 
 
 @functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)

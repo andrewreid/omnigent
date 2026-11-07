@@ -29,7 +29,7 @@ from omnigent.policies.builtins._shell import (
     unwrap_shell_command,
 )
 from omnigent.policies.builtins.github import _ask, _deny, _git_subcommand_index, _worse
-from omnigent.policies.schema import PolicyEvent, PolicyResponse
+from omnigent.policies.schema import PolicyEvent, PolicyResponse, acts_on
 
 _Project = tuple[str | None, str]
 _GATED_COMMAND = re.compile(r"\b(?:git|glab)\b", re.IGNORECASE)
@@ -888,6 +888,7 @@ def gitlab_policy(
                 return _ask("Provide explicit issue text; interactive input requires approval.")
         return None
 
+    @acts_on("tool_call")
     def evaluate(event: PolicyEvent) -> PolicyResponse | None:
         if event.get("type") != "tool_call":
             return None

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from functools import partial
 from types import SimpleNamespace
+from typing import cast
 
 import cachetools
 import click
@@ -14,7 +16,11 @@ from omnigent.cli import _parse_native_hook_allow_cache_seconds
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies import builder
-from omnigent.server.routes.sessions.routes_hooks import _no_policy_allow_body
+from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.server.routes.sessions.routes_hooks import (
+    _no_policy_allow_body,
+    _tool_result_allow_seconds,
+)
 
 _SESSION_ID = "4f5c2c3a1b6d4e0f9a8b7c6d5e4f3a2b"
 
@@ -135,3 +141,18 @@ def test_parse_native_hook_allow_cache_seconds_rejects_non_numbers(raw: object) 
     """A mistyped value fails at startup instead of on every evaluate request."""
     with pytest.raises(click.ClickException):
         _parse_native_hook_allow_cache_seconds(raw)
+
+
+@pytest.mark.parametrize("resolver", [None, lambda: 0.0], ids=["unset", "zero"])
+def test_disabled_cache_never_inspects_policies(resolver: Callable[[], float] | None) -> None:
+    """With the cache off, an evaluation does no work for the tool-result window."""
+
+    class _UninspectedEngine:
+        policies_read_at = 0.0
+
+        def acts_on(self, phase: object) -> bool:
+            raise AssertionError(f"policies inspected for {phase}")
+
+    caps = RuntimeCaps(native_hook_allow_cache_seconds=resolver)
+
+    assert _tool_result_allow_seconds(caps, cast(PolicyEngine, _UninspectedEngine())) is None
