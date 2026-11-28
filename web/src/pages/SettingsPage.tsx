@@ -151,6 +151,8 @@ import {
   DELETE_WORKTREES_ON_ARCHIVE_ENTRY,
 } from "@/pages/settings/search/catalog/git";
 import {
+  CHATGPT_CONNECTION_ENTRY,
+  CLAUDE_CONNECTION_ENTRY,
   DATABRICKS_CONNECTION_ENTRY,
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
@@ -196,6 +198,21 @@ import {
   fetchDatabricksStatus,
   type DatabricksConnectionStatus,
 } from "@/lib/databricksIntegration";
+import {
+  type ChatgptConnectionStatus,
+  type ChatgptDeviceStart,
+  type ChatgptPollStatus,
+  disconnectChatgpt,
+  fetchChatgptStatus,
+  pollChatgptConnect,
+  startChatgptConnect,
+} from "@/lib/chatgptIntegration";
+import {
+  type ClaudeConnectionStatus,
+  disconnectClaude,
+  fetchClaudeStatus,
+  submitClaudeToken,
+} from "@/lib/claudeIntegration";
 import {
   getCurrentIsAdmin,
   getCurrentUserId,
@@ -1615,6 +1632,8 @@ function GithubMark({ className }: { className?: string }) {
 const CONNECTION_PANELS: Record<string, ComponentType> = {
   github: GithubIntegrationControl,
   databricks: DatabricksIntegrationControl,
+  claude: ClaudeIntegrationControl,
+  chatgpt: ChatgptIntegrationControl,
 };
 
 /**
@@ -1726,9 +1745,11 @@ function GithubIntegrationControl() {
           labelClassName="text-sm"
           className="flex-1"
           description={
-            status.connected && status.login
-              ? `Connected as ${status.login}. New sandboxes use your gh and git credentials and add your public SSH keys for SSH access.`
-              : GITHUB_CONNECTION_ENTRY.description
+            status.needs_reconnect
+              ? "GitHub no longer accepts the saved authorization. Disconnect, then connect again."
+              : status.connected && status.login
+                ? `Connected as ${status.login}. New sandboxes use your gh and git credentials and add your public SSH keys for SSH access.`
+                : GITHUB_CONNECTION_ENTRY.description
           }
         />
         <div className="flex shrink-0 items-center gap-2">
@@ -1923,9 +1944,11 @@ function DatabricksIntegrationControl() {
           labelClassName="text-sm"
           className="flex-1"
           description={
-            status.connected && status.workspace_host
-              ? `Connected to ${status.workspace_host}${status.databricks_user ? ` as ${status.databricks_user}` : ""}. New sandboxes access Unity Gateway (MCP and model serving) as you.`
-              : DATABRICKS_CONNECTION_ENTRY.description
+            status.needs_reconnect
+              ? "Databricks no longer accepts the saved authorization. Disconnect, then connect again."
+              : status.connected && status.workspace_host
+                ? `Connected to ${status.workspace_host}${status.databricks_user ? ` as ${status.databricks_user}` : ""}. New sandboxes access Unity Gateway (MCP and model serving) as you.`
+                : DATABRICKS_CONNECTION_ENTRY.description
           }
         />
         <div className="flex shrink-0 items-center gap-2">
@@ -1967,6 +1990,335 @@ function DatabricksIntegrationControl() {
           )}
         </div>
       </div>
+    </SettingsItem>
+  );
+}
+
+/**
+ * Connect / disconnect a Claude subscription. The user runs ``claude
+ * setup-token`` locally and pastes the token; new managed sandboxes then run
+ * Claude Code on their subscription. The token is never shown again — only a
+ * short hint.
+ */
+function ClaudeIntegrationControl() {
+  const [status, setStatus] = useState<ClaudeConnectionStatus | null | "loading">("loading");
+  const [busy, setBusy] = useState(false);
+  const [token, setToken] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await fetchClaudeStatus());
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const onSave = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const rejection = await submitClaudeToken(token);
+      if (rejection === null) {
+        setToken("");
+        await refresh();
+      } else {
+        setError(rejection);
+      }
+    } catch {
+      setError("Couldn't reach the server to save the token. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }, [token, refresh]);
+
+  const onDisconnect = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await disconnectClaude();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't disconnect Claude.");
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }, [refresh]);
+
+  if (status !== "loading" && status !== null && !status.enabled) {
+    return null;
+  }
+  if (status === "loading" || status === null) {
+    return (
+      <SettingsItem entry={CLAUDE_CONNECTION_ENTRY}>
+        <SettingsEntryLabel entry={CLAUDE_CONNECTION_ENTRY} labelClassName="text-sm" />
+        <p className="text-sm text-muted-foreground">
+          {status === "loading" ? "Checking…" : "Claude status is unavailable."}
+        </p>
+      </SettingsItem>
+    );
+  }
+
+  return (
+    <SettingsItem entry={CLAUDE_CONNECTION_ENTRY} className="flex flex-col gap-4">
+      {error !== null && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          {error}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <SettingsEntryLabel
+          entry={CLAUDE_CONNECTION_ENTRY}
+          labelClassName="text-sm"
+          className="flex-1"
+          description={
+            status.connected
+              ? `Connected (${status.token_hint ?? "token stored"}). New sandboxes run Claude Code on your subscription; disconnecting doesn't remove it from sandboxes already running.`
+              : CLAUDE_CONNECTION_ENTRY.description
+          }
+        />
+        <div className="flex shrink-0 items-center gap-2">
+          {status.connected ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(CLAUDE_CONNECTION_ENTRY, "disconnect")}
+              disabled={busy}
+              data-testid="claude-disconnect"
+              onClick={() => void onDisconnect()}
+            >
+              Disconnect
+            </Button>
+          ) : (
+            <>
+              <Input
+                type="password"
+                autoComplete="off"
+                {...settingsControlProps(CLAUDE_CONNECTION_ENTRY, "token")}
+                placeholder="sk-ant-oat01-…"
+                className="h-9 w-64"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                data-testid="claude-token"
+              />
+              <Button
+                size="sm"
+                className="h-9"
+                {...settingsControlProps(CLAUDE_CONNECTION_ENTRY, "save")}
+                disabled={busy || token.trim() === ""}
+                data-testid="claude-connect"
+                onClick={() => void onSave()}
+              >
+                Save token
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </SettingsItem>
+  );
+}
+
+/**
+ * Connect / disconnect a ChatGPT subscription with a device code: show the
+ * one-time code and a link, then poll until the user approves on OpenAI's site.
+ * The server keeps the refresh chain; sandboxes get short-lived access tokens.
+ */
+function ChatgptIntegrationControl() {
+  const [status, setStatus] = useState<ChatgptConnectionStatus | null | "loading">("loading");
+  const [busy, setBusy] = useState(false);
+  const [device, setDevice] = useState<ChatgptDeviceStart | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await fetchChatgptStatus());
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // Poll one request at a time while a device code is showing: overlapping polls
+  // would race to redeem the one-time code. Every round either schedules the
+  // next poll or ends the flow; the code's expiry bounds the whole loop.
+  useEffect(() => {
+    if (device === null) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const delayMs = Math.max(device.interval, 2) * 1000;
+    const expiresAt = Date.now() + device.expires_in * 1000;
+
+    const finish = (result: Exclude<ChatgptPollStatus, { status: "pending" | "unreachable" }>) => {
+      setDevice(null);
+      if (result.status === "complete") {
+        setMessage(null);
+        void refresh();
+      } else if (result.status === "expired") {
+        setMessage("That code expired before it was approved. Start again.");
+      } else {
+        setMessage(result.detail ?? "The ChatGPT sign-in failed. Start again.");
+      }
+    };
+
+    const tick = async () => {
+      const result = await pollChatgptConnect(device.handle);
+      if (cancelled) return;
+      // A lost answer is retried: the server reports a saved login as complete.
+      if (result.status === "pending" || result.status === "unreachable") {
+        if (Date.now() >= expiresAt) finish({ status: "expired" });
+        else timer = window.setTimeout(() => void tick(), delayMs);
+        return;
+      }
+      finish(result);
+    };
+
+    timer = window.setTimeout(() => void tick(), delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [device, refresh]);
+
+  const onConnect = useCallback(async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      setDevice(await startChatgptConnect());
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Couldn't start the ChatGPT sign-in.");
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const onDisconnect = useCallback(async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      if (!(await disconnectChatgpt())) {
+        setMessage(
+          "Disconnected, but the stored sign-in couldn't be read, so it wasn't revoked at OpenAI.",
+        );
+      }
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Couldn't disconnect ChatGPT.");
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }, [refresh]);
+
+  if (status !== "loading" && status !== null && !status.enabled) {
+    return null;
+  }
+  if (status === "loading" || status === null) {
+    return (
+      <SettingsItem entry={CHATGPT_CONNECTION_ENTRY}>
+        <SettingsEntryLabel entry={CHATGPT_CONNECTION_ENTRY} labelClassName="text-sm" />
+        <p className="text-sm text-muted-foreground">
+          {status === "loading" ? "Checking…" : "ChatGPT status is unavailable."}
+        </p>
+      </SettingsItem>
+    );
+  }
+
+  const description = status.needs_reconnect
+    ? "ChatGPT no longer accepts the saved sign-in. Disconnect, then connect again."
+    : status.connected
+      ? `Connected${status.email ? ` as ${status.email}` : ""}${status.plan_type ? ` (${status.plan_type})` : ""}. New sandboxes run native Codex sessions on your subscription.`
+      : CHATGPT_CONNECTION_ENTRY.description;
+
+  return (
+    <SettingsItem entry={CHATGPT_CONNECTION_ENTRY} className="flex flex-col gap-4">
+      {message !== null && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          {message}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <SettingsEntryLabel
+          entry={CHATGPT_CONNECTION_ENTRY}
+          labelClassName="text-sm"
+          className="flex-1"
+          description={description}
+        />
+        <div className="flex shrink-0 items-center gap-2">
+          {status.connected ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(CHATGPT_CONNECTION_ENTRY, "disconnect")}
+              disabled={busy}
+              data-testid="chatgpt-disconnect"
+              onClick={() => void onDisconnect()}
+            >
+              Disconnect
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(CHATGPT_CONNECTION_ENTRY, "connect")}
+              disabled={busy || device !== null}
+              data-testid="chatgpt-connect"
+              onClick={() => void onConnect()}
+            >
+              Connect ChatGPT
+            </Button>
+          )}
+        </div>
+      </div>
+      {device !== null && (
+        <div role="status" className="flex flex-col gap-2 rounded-md border px-3 py-2 text-sm">
+          <span>
+            Open{" "}
+            <a
+              {...settingsControlProps(CHATGPT_CONNECTION_ENTRY, "verificationPage")}
+              href={device.verification_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline underline-offset-2"
+            >
+              {device.verification_url}
+            </a>
+            , sign in, and enter this code:
+          </span>
+          <code data-testid="chatgpt-user-code" className="text-lg font-semibold tracking-widest">
+            {device.user_code}
+          </code>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-muted-foreground">
+              Waiting for approval… Only enter this code if you started this sign-in here.
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(CHATGPT_CONNECTION_ENTRY, "cancel")}
+              data-testid="chatgpt-cancel"
+              onClick={() => setDevice(null)}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
     </SettingsItem>
   );
 }

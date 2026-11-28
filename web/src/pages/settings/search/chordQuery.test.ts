@@ -347,7 +347,7 @@ const SHOWN: SettingsAvailability = {
   accountsEnabled: true,
   archiveWorktreeCleanup: true,
   mcpServices: true,
-  integrationProviders: { github: true, databricks: true },
+  integrationProviders: { github: true, databricks: true, claude: true, chatgpt: true },
   projectKanban: true,
   sessionTitleInstructions: true,
   floatingPanes: true,
