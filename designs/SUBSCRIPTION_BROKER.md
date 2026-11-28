@@ -1,11 +1,17 @@
 # Subscription broker (ChatGPT / Codex first)
 
-> **Status:** built for the Claude and ChatGPT (`codex-native`) paths; the
-> "As built" notes in each section take precedence over the original design
-> text. Not built: the in-process `codex` harness and the opt-in `auth.json`
-> materializer (Path A). Operator setup: `docs/SUBSCRIPTION_CONNECTIONS.md`.
-> **Verified against:** `codex-cli 0.154.0`, plus an empirical spike on
-> 2026-09-27 against a ChatGPT Pro account (results below).
+> **Status:** implemented on the fork (`andrewreid/omnigent`, branch
+> `feat/subscription-broker`) for M1–M4; see the "As built" notes in each
+> section, which take precedence over the original design text. Not built: the
+> in-process `codex` harness and the opt-in `auth.json` materializer (Path A).
+> Upstreaming needs maintainer agreement on the open questions below. Operator
+> setup: `docs/SUBSCRIPTION_CONNECTIONS.md`.
+> **Basis:** `designs/CODEX_SUBSCRIPTION_BROKER.md` (the handoff brief). This doc
+> supersedes the brief where they disagree. Every such point is called out under
+> "Corrections to the brief".
+> **Verified against:** `main` @ `56c6a7f73` and `codex-cli 0.154.0`, plus an
+> empirical spike on 2026-09-27 against a live ChatGPT Pro account (results
+> below).
 
 ## Goal
 
@@ -54,18 +60,19 @@ run. No token values were logged. The chain was revoked (`codex logout`) at the 
 | t6 | Pre-rotation access token used after the rotation | ✅ Still valid. **Rotation does not revoke access tokens already vended.** |
 | t7 | Pre- and post-rotation access tokens after `codex logout` (revoke) | ❌ Both rejected: `Encountered invalidated oauth token for user`. **Revoke kills every access token vended from the chain.** When the refresh callback returned an error, codex retried it **14 times in ~16 s**. |
 
-## Findings that shaped the design
+## Corrections to the brief
 
-1. **Not hourly.** The id_token lives an hour, but the access token lives 10
-   days: a local login's `last_refresh` was 6 days old and still valid. So server-side refreshes are rare, and race exposure is small.
-2. **The leak window is up to 10 days.** This is mitigated by t7:
+1. **Not hourly.** The brief derived an hourly cadence from the id_token. The
+   access token lives 10 days. The laptop confirms it: `last_refresh` was 6 days
+   old and still valid. So server-side refreshes are rare, and race exposure is small.
+2. **Leak window is up to 10 days, not ~1 hour.** This is mitigated by t7:
    disconnect (revoke) cuts off every vended token immediately.
-3. **Codex runs without a refresh token.** Under Path A the key must be present
-   (`""`). Path B needs no file at all.
-4. **Separate logins are independent chains.** A server-side device-code login
-   doesn't disturb the user's own local codex login.
+3. **Open Q1 is resolved.** Codex runs without a refresh token, but under Path A
+   the key must be present (`""`). Path B needs no file at all.
+4. **Open Q2 is resolved.** A server-side device-code login is an independent
+   chain, and the operator's laptop is unaffected.
 5. **The cipher is not KMS-only.** `build_secret_cipher()` selects KMS or Vault
-   Transit (`OMNIGENT_CREDENTIAL_CIPHER`); any `SecretCipher` works.
+   Transit (`OMNIGENT_CREDENTIAL_CIPHER`). "KMS-backed" here means any `SecretCipher`.
 6. **The runner does not hold the launch token.** `_RUNNER_ENV_ALLOWLIST`
    (`omnigent/host/connect.py:477`) excludes `OMNIGENT_HOST_TOKEN`. So the codex
    executor, which runs in the runner, cannot use the existing host broker route.
@@ -95,7 +102,7 @@ run. No token values were logged. The chain was revoked (`codex logout`) at the 
    on account/chatgptAuthTokens/refresh ─▶ re-fetch     refresh_token "", 0600, atomic
 ```
 
-### 1. Store: refresh lease
+### 1. Store: refresh lease (PR 1, built as M2)
 
 **As built.** The primitive lives in `CredentialStore`
 (`omnigent/stores/credential_store/sqlalchemy_store.py`), so every provider gets
@@ -162,17 +169,17 @@ showing the race is real.
 **Why this is mandatory, not hygiene:** OpenAI's auth server may do refresh-token
 *reuse detection* (Auth0-style). There, presenting a rotated-away refresh token
 revokes the whole family, not just the loser's copy. We did not test this, to
-avoid revoking the test chain. We assume it. A lost race must never result in a
+avoid bricking the spike chain. We assume it. A lost race must never result in a
 second upstream refresh.
 
-GitHub and Databricks use the same resolver core. Acceptance:
+PR 1 retrofits GitHub and Databricks onto the same resolver core. Acceptance:
 a multi-process race test (N ≥ 20 processes, shared SQLite and Postgres) shows
 exactly one upstream refresh call, and `invalid_grant` sets `needs_reconnect` and
 does not retry.
 
-### 2. ChatGPT provider + device-code seam
+### 2. ChatGPT provider + device-code seam (PR 2)
 
-> **As built.** The seam is `DeviceCodeHooks` plus
+> **As built (M3).** The seam is `DeviceCodeHooks` plus
 > `create_device_connection_router`. It exposes `POST …/device/start`, which returns
 > `{user_code, verification_url, interval, expires_in, handle}`, and
 > `POST …/device/poll {handle}`, which returns `pending|complete|expired|error`.
@@ -195,7 +202,7 @@ does not retry.
 > A 401, a 400 `invalid_grant`, or `refresh_token_expired|reused|invalidated` is
 > treated as permanent (`RefreshRejected`, so `needs_reconnect`). Codex's source
 > confirms OpenAI does **refresh-token reuse detection** (`refresh_token_reused`),
-> so the refresh lease is required. Disconnect calls the hooks' `revoke` (JSON POST to
+> so the M2 lease is required. Disconnect calls the hooks' `revoke` (JSON POST to
 > `/oauth/revoke` with `token_type_hint=refresh_token`) before deleting the row.
 > Requests send `User-Agent: omnigent`, not codex's `originator` header. Enable
 > the flow with `OMNIGENT_CHATGPT_SUBSCRIPTION_CONNECT=1`. `OMNIGENT_CHATGPT_ISSUER`
@@ -232,8 +239,8 @@ unchanged.
   (open source). The binary confirms the endpoints `/deviceauth/{usercode,token,callback}`,
   `/oauth/{token,revoke}` and the fields `device_auth_id`, `user_code`,
   `authorization_code`, `code_verifier`.
-- `omnigent/server/chatgpt_identity.py`: `resolve_chatgpt_credential` on the shared
-  refresh core. The refresh margin is **2 days**: vended tokens always have at least 2 days
+- `omnigent/server/chatgpt_identity.py`: `resolve_chatgpt_credential` on the PR 1
+  core. The refresh margin is **2 days**: vended tokens always have at least 2 days
   of life, and refreshes happen about every 8 days.
 - `omnigent/server/routes/connections_chatgpt.py`
 - `connections_registry.py`: one `ConnectionProvider("chatgpt", …)`.
@@ -254,7 +261,7 @@ revoke invalidates every vended access token. If the revoke fails, the
 connection is flagged `needs_reconnect` (nothing more is vended) and kept so a
 retried disconnect can still revoke it; the route returns `502`.
 
-### 3. Broker routes
+### 3. Broker routes (PR 3a)
 
 - Existing `GET /v1/hosts/{host_id}/credentials/chatgpt` (launch token) needs no
   code change: registering the resolver is enough. It is used only by the Path A
@@ -275,9 +282,9 @@ Payload (never includes `refresh_token` or `id_token`):
 > over after teardown stops working. An optional `?rejected=<sha256 hex>` names
 > an access token OpenAI refused; the resolver refreshes it if it is current.
 
-### 4. Delivery in the sandbox
+### 4. Delivery in the sandbox (PR 3b)
 
-> **As built, codex-native.**
+> **As built (M4), codex-native.**
 > - **Spike (codex 0.154.0, 2026-09-28):**
 >   - A `--remote` TUI attached to an app-server logged in with
 >     `chatgptAuthTokens` skips the sign-in screen, and nothing is written to
@@ -341,10 +348,10 @@ because the token lives 10 days and is served with at least 2 days left.
 `OMNIGENT_CODEX_REFRESH_INTERVAL_S`, when non-positive, disables renewal. It is
 hooked in `omnigent/host/connect.py` next to `configure_host_gh` (~L4848–4870).
 *id_token:* t8 shows an expired id_token is fine, but codex may parse its claims
-for plan and email. The delivery decides between vending the stored id_token (adding
+for plan and email. PR 3b decides between vending the stored id_token (adding
 it to the host-route payload only) and synthesizing none. Test both.
 
-### 5. Claude subscriptions: Option S
+### 5. Claude subscriptions: Option S (PR 4)
 
 **Why not the codex shape.** Claude Code 2.1.269 does have SDK-host refresh
 hooks. The stream-json control requests are `oauth_token_refresh` (gated on
@@ -382,7 +389,7 @@ CLI on the user's machine, so the server never acts as Anthropic's OAuth client.
   through the same path a Secret-provided token takes. Readiness already
   counts the env var (`_claude_token_env_configured`). So the Claude slice
   needs **neither** the runner-scoped route nor the readiness change. Both
-  belong to the codex delivery, which needs them. One fetch per host launch is
+  move to the codex milestone, which needs them. One fetch per host launch is
   enough, because the token is long-lived.
 - **Opt-in:** `OMNIGENT_CLAUDE_SUBSCRIPTION_CONNECT=1` plus a configured
   cipher. `build_claude_connection()` is the single helper both server
@@ -407,7 +414,7 @@ whether a `.credentials.json` without a `refreshToken` is re-read after
 expiry or a 401, and (b) a policy answer, because the server would act as Claude
 Code's OAuth client.
 
-### 6. Harness readiness
+### 6. Harness readiness (PR 3b)
 
 `omnigent/onboarding/harness_readiness.py` reports `needs-auth` when no *local*
 credential is visible. For codex that check is
@@ -427,9 +434,9 @@ current access token.
 - **Refresh token never leaves the server.** A sandbox cannot mint successors.
 - **Leak window: up to 10 days** (the upstream access-token lifetime). We cannot
   shorten it.
-- **Disconnect revokes.** It revokes the chain upstream and deletes the row. In
-  the t7 test, every access token vended from the chain stopped working. The UI
-  and the operator guide offer it as the incident response.
+- **Kill switch: disconnect.** Revoke upstream and delete the row. Per t7, every
+  vended token dies at once. Offer this in the UI and document it as the
+  incident response.
 - **Path B default: no token at rest in the sandbox.** The token exists in the
   runner's and app-server's memory only. It is readable by a same-uid process with
   ptrace or `/proc` access, so this is a posture improvement, not isolation.
@@ -439,22 +446,19 @@ current access token.
 - **Out of scope:** the credential proxy (`designs/SANDBOX_CREDENTIAL_PROXY.md`,
   #4889, #7436) for true swap-on-access.
 
-## Delivery order
+## PR plan (fork)
 
-1. **KMS envelope** for secrets over 4096 bytes, so a full ChatGPT token set
-   fits in a KMS-backed store.
-2. **Refresh coordination:** the lease, in-flight marker and generation fence
-   in the credential store; GitHub and Databricks retrofitted; `needs_reconnect`;
-   the multi-process race test.
-3. **Claude Option S:** the paste-secret flow, the `claude` provider and the
-   host-side export of `CLAUDE_CODE_OAUTH_TOKEN`.
-4. **ChatGPT:** the device-code seam, the ChatGPT provider, revoke-on-disconnect
-   and the Settings UI.
-5. **Delivery to `codex-native`:** the runner-scoped broker route, Path B
-   login and refresh answering, and broker-aware readiness.
-
-Not included: Path A, the in-process `codex` harness, and adding
-`CODEX_ACCESS_TOKEN` / `CODEX_API_KEY` to `_clean_codex_env`'s `allow_exact`.
+1. **PR 1: lease + CAS refresh core** in the credential store; retrofit GitHub
+   and Databricks; `needs_reconnect`; multi-process race test.
+2. **PR 2: device-code seam + ChatGPT provider + Settings UI.**
+3. **PR 3a: runner-scoped broker route.** Small; can land with PR 2.
+4. **PR 3b: Path B delivery** in `codex` and `codex-native`, plus the opt-in
+   Path A materializer.
+5. **PR 4: Claude Option S** (built first, as M1). Paste-secret flow shape,
+   `claude` provider, host-side export of `CLAUDE_CODE_OAUTH_TOKEN`,
+   precedence rule. Independent of every other PR.
+6. **Side fix, independent:** add `CODEX_ACCESS_TOKEN` (and `CODEX_API_KEY`) to
+   `_clean_codex_env`'s `allow_exact` (`omnigent/inner/codex_executor.py:656`).
 
 End-to-end acceptance: on a `host_type: managed` session whose owner has
 connected ChatGPT, a `codex-native` turn runs with no `OPENAI_API_KEY`, no
@@ -472,20 +476,21 @@ rather than a retry storm.
 2. **Multi-client refresh routing (codex-native).** With the TUI and Omnigent's
    client both attached, which connection receives
    `account/chatgptAuthTokens/refresh`? If it is the TUI, which can't answer it,
-   Path B stalls on 401. Resolved by the spike in section 4: it is broadcast. The fallback is to log in and
+   Path B stalls on 401. Spike this first in PR 3b. The fallback is to log in and
    answer from Omnigent's client only, if codex routes to the logging-in
    connection.
-3. **Refresh-token reuse detection:** assumed, untested. The lease design is safe
+3. **Refresh-token reuse detection:** assumed, untested. The PR 1 design is safe
    either way.
 4. **Business/Enterprise workspaces:** does device-code login work, and does
    `chatgpt_account_id` select the workspace? Not tested (Pro only).
-5. **Terms of service** and the **#7134 tension**: for maintainers to weigh.
+5. **Terms of service** (brief Q4) and **#7134 tension** (brief Q5): unchanged.
+   Still to be raised before any upstream PR.
 6. **Per-agent subscription** (#6318): out of scope. One ChatGPT connection per
    owner.
 7. **#6253 / #8144** (probe-home symlink refresh) matter only to Path A now.
 8. **Claude policy.** To our knowledge, Anthropic restricts third-party
    products from offering claude.ai login (unverified here). Option S, where the
    user's own CLI mints the token and Omnigent runs the real CLI, is the most
-   defensible shape. Needs maintainer confirmation.
+   defensible shape. Confirm before upstreaming.
 9. **Claude setup-token revocation.** Can a setup-token be revoked upstream? If
    not, disconnect only stops future vends.
