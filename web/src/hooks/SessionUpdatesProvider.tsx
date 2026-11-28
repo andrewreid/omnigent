@@ -85,6 +85,9 @@ function listIds(data: ConversationsInfiniteData | undefined): Set<string> {
  *   another user's, and never counts as a new session.
  * @param snapshotArchived - Last streamed archived flag per session, so a
  *   frozen Archived snapshot row reports its flip only once.
+ * @param isNewSession - Whether an id is one this tab has not listed. A watched
+ *   row absent from a list belongs to another list or has just left this one,
+ *   so it never counts as new and joins a list only inside its window.
  * @returns Query hashes of the lists the local patch couldn't settle, which
  *   need a server refetch.
  */
@@ -94,6 +97,7 @@ function applyItemsToCache(
   activeId: string | undefined,
   viewerId: string | null | undefined,
   snapshotArchived: Map<string, boolean>,
+  isNewSession: (id: string) => boolean,
 ): Set<string> {
   // Frames are full rows with explicit nulls; convert null → undefined so a
   // cleared field overlays the cache in the same shape GET /v1/sessions
@@ -187,6 +191,7 @@ function applyItemsToCache(
       filters,
       skipInsert,
       viewerId,
+      (id) => !isNewSession(id),
     );
     for (const row of inserted) {
       if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
@@ -263,7 +268,12 @@ function applyItemsToCache(
   // being new; useSession covers it and ActiveChatOverride keeps it listed.
   const newRows = new Map<string, Conversation>();
   for (const item of itemsById.values()) {
-    if (item.parent_session_id != null || foundAnywhere.has(item.id) || item.id === activeId) {
+    if (
+      item.parent_session_id != null ||
+      foundAnywhere.has(item.id) ||
+      item.id === activeId ||
+      !isNewSession(item.id)
+    ) {
       continue;
     }
     newRows.set(item.id, {
@@ -389,6 +399,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
 
+  // The ids last sent as this tab's watch-set. The socket delivers a tab only
+  // its watched rows and sessions the server announces, so any other id is new.
+  const watchedRef = useRef<ReadonlySet<string>>(new Set());
+
   // Recompute the watch-set from the cache and push it to the socket.
   // setWatched no-ops when the id-set is unchanged, so in-place field
   // patches (and navigation between already-watched sessions) don't bounce
@@ -429,7 +443,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    const watched = ids.filter((id) => !isTempConvId(id));
+    watchedRef.current = new Set(watched);
+    sessionUpdatesSocket.setWatched(watched);
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -629,12 +645,16 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           for (const parentId of parentIds) {
             void queryClient.invalidateQueries({ queryKey: childSessionsQueryKey(parentId) });
           }
+          // A snapshot restates the watch-set, so it never carries a new session.
+          const isNewSession = (id: string) =>
+            frame.type === "changed" && !watchedRef.current.has(id);
           const targets = applyItemsToCache(
             queryClient,
             frame.items,
             activeIdRef.current,
             getCurrentUserId(),
             snapshotArchivedRef.current,
+            isNewSession,
           );
           // Reconcile list membership when the open session's permission
           // changes (e.g. its owner shares it with the viewer directly, or
