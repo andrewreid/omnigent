@@ -222,9 +222,9 @@ describe("mergeItemsIntoPages", () => {
     expect(needsRefetch).toBe(true);
   });
 
-  it("reconciles when the next page's cursor row moves", () => {
-    // Bumping the row "load more" fetches after would leave a stale cursor and
-    // lift the sidebar's completeness watermark above every other row.
+  it("re-anchors a row-id cursor whose row moves, reconciling only when it can't", () => {
+    // "Load more" fetches after the cursor row's current position, so a bumped
+    // cursor row moves to the nearest loaded row above where it was.
     const before: ConversationsInfiniteData = {
       pages: [
         {
@@ -236,15 +236,25 @@ describe("mergeItemsIntoPages", () => {
       ],
       pageParams: [undefined],
     };
-    const bump = (id: string) =>
+    const bump = (id: string, list = before) =>
       mergeItemsIntoPages(
-        before,
+        list,
         new Map<string, SessionListWireItem>([[id, { id, updated_at: 9 }]]),
         DEFAULT_FILTERS,
-      ).needsRefetch;
+      );
 
-    expect(bump("b")).toBe(true);
-    expect(bump("a")).toBe(false);
+    expect(bump("b")).toMatchObject({ needsRefetch: false });
+    expect(bump("b").data?.pages[0].last_id).toBe("a");
+    expect(bump("a")).toMatchObject({ needsRefetch: false });
+    expect(bump("a").data?.pages[0].last_id).toBe("b");
+    // No loaded row sorts above the old position: only the server can say.
+    const tied = {
+      ...before,
+      pages: [
+        { ...before.pages[0], data: [conv("a", { updated_at: 2 }), before.pages[0].data[1]] },
+      ],
+    };
+    expect(bump("b", tied).needsRefetch).toBe(true);
     // A cursor the server filtered out of the page (a side chat) falls back to
     // the last loaded row, as the sidebar's boundary does.
     const filtered = { ...before, pages: [{ ...before.pages[0], last_id: "side_chat" }] };
