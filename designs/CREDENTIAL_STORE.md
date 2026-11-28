@@ -135,8 +135,7 @@ hide a misconfiguration.
 On the demo/prod EKS cluster the server runs as the `omnigent-server`
 ServiceAccount, annotated with an IAM role (`eks.amazonaws.com/role-arn`) whose
 policy allows `kms:Encrypt`/`kms:Decrypt`/`kms:GenerateDataKey`/`kms:DescribeKey`
-on the one credential key (`GenerateDataKey` only for secrets over 4 KB). No AWS
-credentials sit in the pod; the KMS key ARN is passed as
+on the one credential key (`GenerateDataKey` only for secrets over 4 KB). No AWS credentials sit in the pod; the KMS key ARN is passed as
 plain config (`OMNIGENT_CREDENTIAL_KMS_KEY_ID`), not a secret. The key + role +
 policy are provisioned in the infra repo (Pulumi, `cloud-infra/core`).
 
