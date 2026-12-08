@@ -407,6 +407,12 @@ SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
     {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set"}
 )
 
+# Tool calls whose approval guards every engine carries, so a caller that skips
+# evaluation when no policies apply must still evaluate them.
+ALWAYS_EVALUATED_TOOL_CALLS: frozenset[str] = (
+    frozenset({"sys_add_policy"}) | SCHEDULED_TASK_APPROVAL_TOOLS
+)
+
 
 # Settings a user weighs before approving, shown first in this order so
 # unexpected extra arguments cannot push them out of the prompt.
