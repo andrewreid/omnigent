@@ -1331,6 +1331,44 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
+  it("places a watched folder row in Mine only once it sorts inside Mine's window", () => {
+    // Folder rows are watched alongside Mine's; one older than Mine's loaded
+    // window belongs to an unloaded page, not to Mine's top.
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const mineKey = ["conversations", "", false, null, "mine"];
+      const mineRows = [conv("conv_a"), conv("conv_b")].map((row, index) => ({
+        ...row,
+        updated_at: 10 - index,
+      }));
+      client.setQueryData<ConversationsInfiniteData>(mineKey, {
+        pages: [{ data: mineRows, first_id: "conv_a", last_id: "conv_b", has_more: true }],
+        pageParams: [undefined],
+      });
+      seedProjectFolder(client, "alpha", ["conv_old"]);
+      renderProvider(client, ["/"]);
+      expect(lastWatched()).toEqual(["conv_a", "conv_b", "conv_old"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const handler = frameHandler();
+      const mineIds = () =>
+        client.getQueryData<ConversationsInfiniteData>(mineKey)!.pages[0].data.map((row) => row.id);
+      const old = { ...conv("conv_old"), updated_at: 1 };
+
+      act(() => handler({ type: "snapshot", items: [...mineRows, old] }));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(mineIds()).toEqual(["conv_a", "conv_b"]);
+
+      act(() => handler({ type: "changed", items: [{ ...old, updated_at: 20 }] }));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(mineIds()).toEqual(["conv_old", "conv_a", "conv_b"]);
+      expect(listInvalidations(invalidate)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      clearRecentlyCreated();
+    }
+  });
+
   it("refetches only the new session's folder when a filed session appears", () => {
     vi.useFakeTimers();
     try {
@@ -1430,7 +1468,7 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
-  it("refetches only the folder whose next-page cursor row moved", () => {
+  it("re-anchors a folder's next-page cursor when its row moves, refetching nothing", () => {
     vi.useFakeTimers();
     try {
       const client = new QueryClient();
@@ -1450,9 +1488,15 @@ describe("SessionUpdatesProvider list invalidation", () => {
       );
       act(() => vi.advanceTimersByTime(300));
 
-      expect(invalidatedKeys(client, invalidate)).toEqual([
-        JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
-      ]);
+      expect(invalidatedKeys(client, invalidate)).toEqual([]);
+      expect(
+        client.getQueryData<ConversationsInfiniteData>([
+          "project-sessions",
+          "Sprint 42",
+          "updated_at",
+          false,
+        ])?.pages[0].last_id,
+      ).toBe("conv_s1");
     } finally {
       vi.useRealTimers();
     }
