@@ -6183,6 +6183,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """The policy-tree walk with no full rows, so no member is hydrated.
+
+        A subclass that hasn't opted in to that walk gets ``None`` here too.
+        """
+        return cast(
+            "PagedList[SpawnTreeUsage] | None",
+            self.list_spawn_tree_for_policy_page(
+                root_conversation_id, full_row_ids=frozenset(), limit=limit, after=after
+            ),
+        )
+
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
