@@ -109,6 +109,9 @@ function listIds(data: ConversationsInfiniteData | undefined): Set<string> {
  *   another user's, and never counts as a new session.
  * @param snapshotArchived - Last streamed archived flag per session, so a
  *   frozen Archived snapshot row reports its flip only once.
+ * @param isNewSession - Whether the server announced an id rather than
+ *   restating a watched one. A watched row absent from a list belongs to another
+ *   list or has just left this one, so it joins a list only inside its window.
  * @returns Query hashes of the lists the local patch couldn't settle, which
  *   need a server refetch.
  */
@@ -119,7 +122,7 @@ function applyItemsToCache(
   viewerId: string | null | undefined,
   snapshotArchived: Map<string, boolean>,
   ticketOnlyIds: ReadonlySet<string>,
-  discoveredIds: ReadonlySet<string>,
+  isNewSession: (id: string) => boolean,
 ): Set<string> {
   // Frames are full rows with explicit nulls; convert null → undefined so a
   // cleared field overlays the cache in the same shape GET /v1/sessions
@@ -147,7 +150,7 @@ function applyItemsToCache(
   // membership is the server's call, re-read on an access_changed frame or when
   // the session's permission changes.
   const activeItem = activeId === undefined ? undefined : itemsById.get(activeId);
-  const excludedFromDiscovery = (id: string) => ticketOnlyIds.has(id) && !discoveredIds.has(id);
+  const excludedFromDiscovery = (id: string) => ticketOnlyIds.has(id) && !isNewSession(id);
   const skipInsert = (id: string) =>
     excludedFromDiscovery(id) ||
     isSessionDeleting(id) ||
@@ -217,6 +220,7 @@ function applyItemsToCache(
       filters,
       skipInsert,
       viewerId,
+      (id) => !isNewSession(id),
     );
     for (const row of inserted) {
       if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
@@ -294,7 +298,7 @@ function applyItemsToCache(
   const newRows = new Map<string, Conversation>();
   for (const item of itemsById.values()) {
     if (
-      excludedFromDiscovery(item.id) ||
+      !isNewSession(item.id) ||
       item.parent_session_id != null ||
       foundAnywhere.has(item.id) ||
       item.id === activeId
@@ -615,7 +619,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       }
     });
 
-    const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered = []) => {
+    const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered) => {
       switch (frame.type) {
         case "heartbeat":
           return;
@@ -737,6 +741,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             }
           }
           for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
+          // A snapshot only restates watched rows. A tab still joining the shared
+          // socket gets announced rows alone, without the list naming them.
+          const isNewSession = (id: string) =>
+            frame.type === "changed" && (discovered?.includes(id) ?? true);
           const targets = applyItemsToCache(
             queryClient,
             frame.items,
@@ -744,7 +752,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             getCurrentUserId(),
             snapshotArchivedRef.current,
             ticketOnlyIdsRef.current,
-            new Set(discovered),
+            isNewSession,
           );
           // Reconcile list membership when the open session's permission
           // changes (e.g. its owner shares it with the viewer directly, or

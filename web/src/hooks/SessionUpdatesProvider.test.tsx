@@ -374,10 +374,10 @@ describe("SessionUpdatesProvider watch-set", () => {
 // The frame handler the provider registered on the mocked socket. Feeding
 // frames through it exercises the real provider logic (fingerprint tracking,
 // cache application) without a live WebSocket.
-function frameHandler(): (frame: unknown) => void {
+function frameHandler(): (frame: unknown, discovered?: readonly string[]) => void {
   const call = subscribe.mock.calls.at(-1);
   if (!call) throw new Error("provider never subscribed to the socket");
-  return call[0] as unknown as (frame: unknown) => void;
+  return call[0] as unknown as (frame: unknown, discovered?: readonly string[]) => void;
 }
 
 // Any refetch of the session lists, as opposed to e.g. a comments refresh.
@@ -1383,6 +1383,54 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
+  it("places a watched folder row in Mine only once it sorts inside Mine's window", () => {
+    // Folder rows are watched alongside Mine's; one older than Mine's loaded
+    // window belongs to an unloaded page, not to Mine's top.
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const mineKey = ["conversations", "", false, null, "mine"];
+      const mineRows = [conv("conv_a"), conv("conv_b")].map((row, index) => ({
+        ...row,
+        updated_at: 10 - index,
+      }));
+      client.setQueryData<ConversationsInfiniteData>(mineKey, {
+        pages: [{ data: mineRows, first_id: "conv_a", last_id: "conv_b", has_more: true }],
+        pageParams: [undefined],
+      });
+      seedProjectFolder(client, "alpha", ["conv_old"]);
+      renderProvider(client, ["/"]);
+      expect(lastWatched()).toEqual(["conv_a", "conv_b", "conv_old"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const handler = frameHandler();
+      const mineIds = () =>
+        client.getQueryData<ConversationsInfiniteData>(mineKey)!.pages[0].data.map((row) => row.id);
+      const old = { ...conv("conv_old"), updated_at: 1 };
+
+      act(() => handler({ type: "snapshot", items: [...mineRows, old] }));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(mineIds()).toEqual(["conv_a", "conv_b"]);
+
+      // A watched row that has just left every list is not a new session either.
+      const gone = { ...conv("conv_gone"), updated_at: 2 };
+      act(() => handler({ type: "changed", items: [{ ...old, updated_at: 2 }, gone] }, []));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(mineIds()).toEqual(["conv_a", "conv_b"]);
+
+      act(() => handler({ type: "changed", items: [{ ...old, updated_at: 20 }] }, []));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(mineIds()).toEqual(["conv_old", "conv_a", "conv_b"]);
+      expect(listInvalidations(invalidate)).toEqual([]);
+
+      // Announced by the server (say, an older session just shared back): new.
+      act(() => handler({ type: "changed", items: [gone] }, ["conv_gone"]));
+      expect(mineIds()).toEqual(["conv_gone", "conv_old", "conv_a", "conv_b"]);
+    } finally {
+      vi.useRealTimers();
+      clearRecentlyCreated();
+    }
+  });
+
   it("refetches only the new session's folder when a filed session appears", () => {
     vi.useFakeTimers();
     try {
@@ -1482,7 +1530,7 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
-  it("refetches only the folder whose next-page cursor row moved", () => {
+  it("re-anchors a folder's next-page cursor when its row moves, refetching nothing", () => {
     vi.useFakeTimers();
     try {
       const client = new QueryClient();
@@ -1502,9 +1550,15 @@ describe("SessionUpdatesProvider list invalidation", () => {
       );
       act(() => vi.advanceTimersByTime(300));
 
-      expect(invalidatedKeys(client, invalidate)).toEqual([
-        JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
-      ]);
+      expect(invalidatedKeys(client, invalidate)).toEqual([]);
+      expect(
+        client.getQueryData<ConversationsInfiniteData>([
+          "project-sessions",
+          "Sprint 42",
+          "updated_at",
+          false,
+        ])?.pages[0].last_id,
+      ).toBe("conv_s1");
     } finally {
       vi.useRealTimers();
     }
