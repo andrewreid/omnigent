@@ -102,6 +102,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _handle_mcp_tools_call,
+    _spawn_policies_changed_broadcast,
 )
 from omnigent.server.routes.sessions.routes_permissions import (
     _policy_description,
@@ -594,32 +595,36 @@ def register_agent_routes(
                 code=ErrorCode.INTERNAL_ERROR,
             )
         await asyncio.to_thread(artifact_store.put, new_loc, bundle_bytes)
-        if agent_store.supports_config_edit:
-            updated = await asyncio.to_thread(
-                agent_store.update, agent.id, new_loc, user_id, description=spec.description
-            )
-        else:
-            updated = await asyncio.to_thread(agent_store.update, agent.id, new_loc, user_id)
-        if updated is None:
-            raise OmnigentError(
-                f"Agent not found: {agent.id!r}",
-                code=ErrorCode.NOT_FOUND,
-            )
-
-        if agent_cache is not None:
-            # Only server agents may expand ${VAR} against the server env;
-            # user agents are tenant input. The swap re-extracts the whole
-            # bundle and deletes the old one, so it runs off the loop; a
-            # cancelled request still waits for it, leaving the cache in step
-            # with the stored bundle.
-            async with replace_lock:
-                await to_thread_joined(
-                    agent_cache.replace,
-                    agent.id,
-                    new_loc,
-                    bundle_bytes,
-                    expand_env=agent.operator_authored,
+        try:
+            if agent_store.supports_config_edit:
+                updated = await to_thread_joined(
+                    agent_store.update, agent.id, new_loc, user_id, description=spec.description
                 )
+            else:
+                updated = await to_thread_joined(agent_store.update, agent.id, new_loc, user_id)
+            if updated is None:
+                raise OmnigentError(
+                    f"Agent not found: {agent.id!r}",
+                    code=ErrorCode.NOT_FOUND,
+                )
+
+            if agent_cache is not None:
+                # Only server agents may expand ${VAR} against the server env;
+                # user agents are tenant input. The swap re-extracts the whole
+                # bundle and deletes the old one, so it runs off the loop; a
+                # cancelled request still waits for it, leaving the cache in step
+                # with the stored bundle.
+                async with replace_lock:
+                    await to_thread_joined(
+                        agent_cache.replace,
+                        agent.id,
+                        new_loc,
+                        bundle_bytes,
+                        expand_env=agent.operator_authored,
+                    )
+        finally:
+            # The new bundle can bring guardrails; runners may be skipping checks.
+            _spawn_policies_changed_broadcast()
 
         return await asyncio.to_thread(
             _to_agent_object,

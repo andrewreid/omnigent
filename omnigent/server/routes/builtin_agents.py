@@ -239,6 +239,13 @@ def _config_headers(response: Response, agent: Agent) -> None:
     response.headers["Access-Control-Expose-Headers"] = "ETag"
 
 
+def _notify_runners_of_agent_change() -> None:
+    """Make runners re-check policies: an agent's guardrails changed, or the agent is gone."""
+    from omnigent.server.routes._sessions.orchestration import _spawn_policies_changed_broadcast
+
+    _spawn_policies_changed_broadcast()
+
+
 def install_user_agent(
     agent_store: AgentStore,
     artifact_store: ArtifactStore,
@@ -432,15 +439,20 @@ def create_builtin_agents_router(
             and not (location == agent.bundle_location and agent.description is None)
         ):
             description = spec.description
-        updated = await asyncio.to_thread(
-            agent_store.update_configuration, agent, location, description=description
-        )
-        if updated is None:
-            # A concurrent identical edit may reference this same content-addressed artifact.
-            return _config_error(412, "precondition_failed", "Agent changed; reload before saving")
-        # Evicting deletes the extracted bundle from disk; keep it off the event loop,
-        # and finish it even if the request is cancelled, so the cache can't go stale.
-        await to_thread_joined(agent_cache.evict, agent.id)
+        try:
+            updated = await to_thread_joined(
+                agent_store.update_configuration, agent, location, description=description
+            )
+            if updated is None:
+                # A concurrent identical edit may reference this same content-addressed artifact.
+                return _config_error(
+                    412, "precondition_failed", "Agent changed; reload before saving"
+                )
+            # Evicting deletes the extracted bundle from disk; keep it off the event loop,
+            # and finish it even if the request is cancelled, so the cache can't go stale.
+            await to_thread_joined(agent_cache.evict, agent.id)
+        finally:
+            _notify_runners_of_agent_change()
         _config_headers(response, updated)
         return agent_config_object(updated, spec)
 
@@ -580,15 +592,18 @@ def create_builtin_agents_router(
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)
-        agent = await asyncio.to_thread(
-            install_user_agent,
-            agent_store,
-            artifact_store,
-            agent_cache,
-            owner=user_id,
-            name=spec.name,
-            bundle_bytes=bundle_bytes,
-        )
+        try:
+            agent = await to_thread_joined(
+                install_user_agent,
+                agent_store,
+                artifact_store,
+                agent_cache,
+                owner=user_id,
+                name=spec.name,
+                bundle_bytes=bundle_bytes,
+            )
+        finally:
+            _notify_runners_of_agent_change()
         # Loads (extracts) the just-written bundle; keep it off the event loop.
         return await asyncio.to_thread(_to_agent_object, agent, agent_cache)
 
@@ -633,8 +648,11 @@ def create_builtin_agents_router(
                     },
                 )
         # Blobs stay: copies of this agent may share its bundle_location.
-        await asyncio.to_thread(agent_store.delete, agent.id)
-        await to_thread_joined(agent_cache.evict, agent.id)
+        try:
+            await to_thread_joined(agent_store.delete, agent.id)
+            await to_thread_joined(agent_cache.evict, agent.id)
+        finally:
+            _notify_runners_of_agent_change()
         return {"id": agent.id, "deleted": True}
 
     return router

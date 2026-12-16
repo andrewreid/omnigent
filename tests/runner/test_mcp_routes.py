@@ -10,7 +10,7 @@ summarizer, harness forwarding — is driven through the real HTTP handler.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +25,7 @@ from omnigent.runner import mcp_routes
 from omnigent.runner.mcp_execution_registry import McpExecutionRegistry
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.native.orchestration import ResolvedSpec
+from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.harnesses.process_manager import NoLiveHarnessError
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, DatabricksAuth, ExecutorSpec, ProviderAuth
@@ -159,7 +160,7 @@ class Harness:
         async def _explicit_workspace(session_id: str) -> Path | None:
             return Path("/tmp/session-workspace")
 
-        mcp_routes.register_mcp_routes(
+        self.run_builtin = mcp_routes.register_mcp_routes(
             self.app,
             _publish_event=lambda sid, payload: self.published.append((sid, payload)),
             _recover_undrained_subagent_results=_recover,
@@ -386,7 +387,6 @@ async def test_builtin_self_compaction_uses_the_route_session() -> None:
 async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: str) -> None:
     """A late policy reply cannot acquire the turn that replaced its caller."""
     from omnigent.runner.mcp_execution_registry import MCP_OPERATION_ID_PARAM
-    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 
     h = Harness()
     h.spec_cache[SESSION] = _spec()
@@ -444,6 +444,74 @@ async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: 
         assert replayed_status == 200
         assert json.loads(replayed["result"]["output"]) == {"queued": True}
         assert h.compaction_requests == [SESSION]
+
+
+def _allowing_policy_client(on_evaluate: Callable[[], None]) -> httpx.AsyncClient:
+    """Return a server client that allows every tool phase and serves nothing else."""
+
+    async def _handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/policies/evaluate"), request.url.path
+        on_evaluate()
+        return httpx.Response(
+            200, json={"result": "POLICY_ACTION_ALLOW", "_omnigent_return_ask": True}
+        )
+
+    return httpx.AsyncClient(base_url="http://server", transport=httpx.MockTransport(_handle))
+
+
+async def test_locally_dispatched_compaction_is_refused_once_its_turn_ended() -> None:
+    """Local dispatch keeps the admission guard the execute route applies."""
+    h = Harness()
+    h.spec_cache[SESSION] = _spec()
+    epoch = 1
+
+    def _stop_the_turn() -> None:
+        nonlocal epoch
+        epoch = 2
+
+    async with _allowing_policy_client(_stop_the_turn) as client:
+        for started_at, expected in (
+            (1, {"error": "The requesting turn is no longer active."}),
+            (2, {"queued": True}),
+        ):
+            manager = ProxyMcpManager(
+                SESSION,
+                client,
+                execution_registry=h.registry,
+                compaction_admission_guard=lambda started_at=started_at: epoch == started_at,
+                local_executor=h.run_builtin,
+            )
+            assert json.loads(await manager.call_tool(None, "sys_session_compact", {})) == expected
+
+    assert h.compaction_requests == [SESSION]
+
+
+@pytest.mark.parametrize(
+    "resolve_error", [RuntimeError("redacted bundle at /secret/path"), None], ids=["error", "none"]
+)
+async def test_locally_dispatched_builtin_is_refused_without_a_spec(
+    monkeypatch: pytest.MonkeyPatch, resolve_error: Exception | None
+) -> None:
+    """Local dispatch refuses a session whose spec can't be resolved, as the route does."""
+    dispatched: list[str] = []
+
+    async def _execute_tool(**kwargs: Any) -> str:
+        dispatched.append(kwargs["tool_name"])
+        return "ok"
+
+    monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _execute_tool)
+    h = Harness(spec_resolver=object())
+    h.resolve_error = resolve_error
+    async with _allowing_policy_client(lambda: None) as client:
+        manager = ProxyMcpManager(
+            SESSION, client, execution_registry=h.registry, local_executor=h.run_builtin
+        )
+        output = json.loads(await manager.call_tool(None, "sys_files_list", {}))
+
+    _, routed = await h.execute(_call("sys_files_list"))
+    assert output == {"error": routed["error"]["message"]}
+    assert "/secret/path" not in output["error"]
+    assert dispatched == []
 
 
 async def test_builtin_tool_dispatch_passes_session_context(
