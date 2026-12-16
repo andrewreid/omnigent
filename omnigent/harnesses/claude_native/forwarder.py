@@ -24,9 +24,15 @@ from omnigent.debug_logging import debug_event
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
+    _EXPECTED_CLOSE_FILE,
+    _OMNIGENT_KILL_FILE,
+    _RESUME_COST_BASELINE_FILE,
     AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    CLAUDE_STARTUP_CONTEXT_FILE,
+    CLAUDE_STARTUP_PROMPT_FILE,
     OBSERVER_HOOK_STDERR_FILE,
     TRANSCRIPT_TIMESTAMP_RESOLUTION_S,
     ApiRetry,
@@ -1542,9 +1548,10 @@ _FORWARDER_OWNED_BRIDGE_FILES = (
     # Compaction-boundary cursor. Only this module reads or writes it, and
     # every access sits inside the poll-loop body, so its changes are always
     # our own output. A pending boundary whose POST failed is retried off
-    # ``status_retries`` / ``item_retries``, which the gate already consults —
-    # so nothing here needs the fingerprint to notice the write.
+    # ``compaction_retries``, which the gate already consults.
     _COMPACTION_STATE_FILE,
+    # Resume cost baseline: read once per session, then only written here.
+    _RESUME_COST_BASELINE_FILE,
     # Sink for permanently-undeliverable payloads, shared by every native
     # forwarder. Written for operators to inspect, not consumed by the loop.
     _DEAD_LETTER_FILE,
@@ -1566,6 +1573,13 @@ _OTHER_PRODUCER_BRIDGE_FILES = (
     # Framework context the executor stages for the prompt-submit hook to
     # inject into Claude's next turn; the poll loop never reads it.
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    # Private launch files for the startup hook and the claude command line.
+    CLAUDE_STARTUP_CONTEXT_FILE,
+    CLAUDE_STARTUP_PROMPT_FILE,
+    # Terminal-teardown markers the runner reads when the pane exits.
+    _EXPECTED_CLOSE_FILE,
+    _OMNIGENT_KILL_FILE,
 )
 
 # Sub-agent transcripts grow; their sibling ``agent-*.meta.json`` is read once
@@ -2062,6 +2076,7 @@ async def forward_claude_transcript_to_session(
                         retry_trackers=(
                             item_retries,
                             status_retries,
+                            compaction_retries,
                             subagent_start_retries,
                             subagent_item_retries,
                             subagent_status_retries,
