@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 
+from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.codex_native import hook as codex_native_hook
 from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
 from omnigent.harnesses.codex_native.bridge import (
@@ -653,6 +659,210 @@ def test_relay_answer_opens_window_only_for_the_hooks_session(
     assert _run_hook(bridge_dir, payload, monkeypatch) == 0
 
     assert (policy_allow_cache._read_state(bridge_dir)[0] > 0) is window_opens
+
+
+class _ScriptedServer:
+    """The runner's server client: one step per POST, repeating the last.
+
+    A step is a ``(status, body)`` answer or an exception to raise.
+    """
+
+    def __init__(self, *steps: tuple[int, dict[str, object]] | Exception) -> None:
+        self.steps = steps
+        self.bodies: list[dict[str, object]] = []
+
+    async def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+        self.bodies.append(json)
+        step = self.steps[min(len(self.bodies), len(self.steps)) - 1]
+        if isinstance(step, Exception):
+            raise step
+        status, body = step
+        return httpx.Response(status, json=body, request=httpx.Request("POST", f"http://s{url}"))
+
+
+@contextmanager
+def _live_relay(bridge_dir: Path, server: _ScriptedServer) -> Iterator[None]:
+    """Run the runner's tool relay for ``conv_active`` in front of *server*."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    relay = claude_native_bridge.start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[],
+        tool_executor=None,  # type: ignore[arg-type]
+        loop=loop,
+        policy_client=server,  # type: ignore[arg-type]
+        session_id="conv_active",
+    )
+    try:
+        yield
+    finally:
+        relay.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+
+def _run_installed_command(
+    bridge_dir: Path, payload: dict[str, object], python: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run the command ``hooks.json`` installs, with *python* as its fallback interpreter."""
+    return subprocess.run(
+        ["/bin/sh", "-c", _codex_policy_hook_command(bridge_dir, str(python))],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def _echoing_python(directory: Path) -> Path:
+    """Write a fallback interpreter that prints the payload it was given."""
+    python = directory / "python"
+    python.write_text("#!/bin/sh\nexec cat\n", encoding="utf-8")
+    python.chmod(0o755)
+    return python
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.01)
+
+
+_PRE_TOOL_USE = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}}
+_DENY_ANSWER = (200, {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"})
+
+
+@pytest.mark.parametrize(
+    ("steps", "unavailable_action", "decision"),
+    [
+        ([httpx.ConnectError("refused")], None, "ask"),
+        ([httpx.ConnectError("refused")], "deny", "deny"),
+        ([httpx.ConnectError("refused"), (503, {}), _DENY_ANSWER], None, "deny"),
+        ([(429, {}), (429, {}), _DENY_ANSWER], None, "deny"),
+        ([httpx.RequestError("no auth token"), _DENY_ANSWER], None, "deny"),
+        ([(403, {})], None, "ask"),
+    ],
+    ids=["outage", "outage_fail_closed", "recovery", "rate_limit", "auth_lapse", "final_4xx"],
+)
+def test_relay_and_python_hook_give_the_same_verdict(
+    bridge_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    steps: list[tuple[int, dict[str, object]] | Exception],
+    unavailable_action: str | None,
+    decision: str,
+) -> None:
+    """
+    The relay answers the installed command exactly as the Python hook would.
+
+    The command's fallback interpreter doesn't exist, so its output can only
+    come from the relay.
+    """
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.5)
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S", 0.01)
+    # The relay shares this process, so its log lines would mix with the hook's output.
+    monkeypatch.setattr(claude_native_bridge._logger, "disabled", True)
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    if unavailable_action is not None:
+        monkeypatch.setenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, unavailable_action)
+    server = _ScriptedServer(*steps)
+    with _live_relay(bridge_dir, server):
+        result = _run_installed_command(bridge_dir, _PRE_TOOL_USE, tmp_path / "no-python")
+    assert result.returncode == 0, result.stderr
+    assert server.bodies[0]["event"]["context"]["harness"] == "codex-native"
+    assert len({body["_omnigent_elicitation_id"] for body in server.bodies}) == 1
+
+    with _live_relay(bridge_dir, _ScriptedServer(*steps)):
+        assert _run_hook(bridge_dir, _PRE_TOOL_USE, monkeypatch) == 0
+    relay_output = json.loads(result.stdout)
+    assert relay_output == json.loads(capsys.readouterr().out)
+    assert relay_output["hookSpecificOutput"]["permissionDecision"] == decision
+
+
+def test_relay_keeps_waiting_when_a_gateway_cuts_a_held_approval(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A front door's 504s on a parked approval re-park it and spend no outage budget."""
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_HELD_POLL_FLOOR_S", 0.0)
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.05)
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S", 0.02)
+    server = _ScriptedServer(*[(504, {})] * 6, _DENY_ANSWER)
+    with _live_relay(bridge_dir, server):
+        result = _run_installed_command(bridge_dir, _PRE_TOOL_USE, tmp_path / "no-python")
+
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert len({body["_omnigent_elicitation_id"] for body in server.bodies}) == 1
+
+
+def test_relay_stops_reparking_an_approval_whose_hook_was_killed(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex ending the hook ends the runner's retries, as it ended the Python hook's."""
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_HELD_POLL_FLOOR_S", 0.0)
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S", 0.02)
+    server = _ScriptedServer((504, {}))
+    with _live_relay(bridge_dir, server):
+        hook = subprocess.Popen(
+            ["/bin/sh", "-c", _codex_policy_hook_command(bridge_dir, str(tmp_path / "none"))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert hook.stdin is not None
+        hook.stdin.write(json.dumps(_PRE_TOOL_USE).encode())
+        hook.stdin.close()
+        _wait_until(lambda: len(server.bodies) >= 3)
+        os.killpg(hook.pid, signal.SIGKILL)
+        hook.wait(timeout=10)
+
+        def settled() -> bool:
+            before = len(server.bodies)
+            time.sleep(0.5)
+            return len(server.bodies) == before
+
+        _wait_until(settled)
+
+
+def test_relay_shutdown_hands_a_waiting_hook_to_python(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner stopping mid-approval leaves the decision to the Python hook."""
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_HELD_POLL_FLOOR_S", 0.0)
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S", 0.02)
+    python = _echoing_python(tmp_path)
+    server = _ScriptedServer((504, {}))
+    results: list[subprocess.CompletedProcess[str]] = []
+    hook = threading.Thread(
+        target=lambda: results.append(_run_installed_command(bridge_dir, _PRE_TOOL_USE, python))
+    )
+    with _live_relay(bridge_dir, server):
+        hook.start()
+        _wait_until(lambda: len(server.bodies) >= 3)
+    hook.join(timeout=30)
+
+    assert json.loads(results[0].stdout) == _PRE_TOOL_USE
+
+
+def test_installed_command_replays_stdin_into_python_without_a_relay(
+    bridge_dir: Path, tmp_path: Path
+) -> None:
+    """Before the relay starts, and after it is gone, the Python hook gets the payload."""
+    python = _echoing_python(tmp_path)
+
+    assert json.loads(_run_installed_command(bridge_dir, _PRE_TOOL_USE, python).stdout) == (
+        _PRE_TOOL_USE
+    )
+    with _live_relay(bridge_dir, _ScriptedServer(_DENY_ANSWER)):
+        pass
+    assert (bridge_dir / "tool_relay.env").is_file()
+    assert json.loads(_run_installed_command(bridge_dir, _PRE_TOOL_USE, python).stdout) == (
+        _PRE_TOOL_USE
+    )
 
 
 def test_bridge_state_write_closes_allow_window(bridge_dir: Path) -> None:

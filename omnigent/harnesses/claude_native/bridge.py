@@ -9434,6 +9434,7 @@ def _tool_relay_handler_factory(
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
                 "/hook/claude/memory-permission",
+                "/hook/codex/evaluate-policy",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -9471,6 +9472,9 @@ def _tool_relay_handler_factory(
                 return
             if self.path == "/hook/claude/evaluate-policy":
                 self._handle_hook_evaluate(payload)
+                return
+            if self.path == "/hook/codex/evaluate-policy":
+                self._handle_codex_hook_evaluate(payload)
                 return
             if self.path == "/hook/claude/event":
                 self._handle_claude_hook(payload)
@@ -9560,6 +9564,31 @@ def _tool_relay_handler_factory(
             self.end_headers()
             if raw:
                 self.wfile.write(raw)
+
+        def _handle_codex_hook_evaluate(self, payload: _JsonObject) -> None:
+            """Serve one Codex policy hook event with the Codex hook's own evaluation.
+
+            It posts to this relay's ``/policies/evaluate``, as the hook process
+            does. It stops once the hook's curl disconnects or the relay closes,
+            and then sends no answer, so a live hook falls back to Python.
+            """
+            from omnigent.harnesses.codex_native.hook import evaluate_hook_payload
+
+            if bridge_dir is None:
+                self._respond_hook_output(None)
+                return
+            with selectors.DefaultSelector() as connection_monitor:
+                connection_monitor.register(self.connection, selectors.EVENT_READ)
+
+                def abandoned() -> bool:
+                    return (closed is not None and closed.is_set()) or bool(
+                        connection_monitor.select(0)
+                    )
+
+                output = evaluate_hook_payload(bridge_dir, payload, abandoned=abandoned)
+                if abandoned():
+                    return
+            self._respond_hook_output(output)
 
         def _handle_hook_evaluate(self, payload: _JsonObject) -> None:
             """Serve one Claude policy hook event end to end.
