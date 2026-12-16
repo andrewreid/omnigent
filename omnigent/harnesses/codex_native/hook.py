@@ -16,6 +16,7 @@ import json
 import sys
 import time
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -119,8 +120,30 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     if not isinstance(payload, dict):
         print("omnigent codex evaluate-policy hook: expected JSON object", file=sys.stderr)
         return 0
+    hook_output = evaluate_hook_payload(Path(args.bridge_dir), payload)
+    if hook_output is not None:
+        sys.stdout.write(json.dumps(hook_output))
+    return 0
 
-    bridge_dir = Path(args.bridge_dir)
+
+def evaluate_hook_payload(
+    bridge_dir: Path,
+    payload: dict[str, object],
+    *,
+    abandoned: Callable[[], bool] | None = None,
+) -> dict[str, object] | None:
+    """
+    Evaluate one policy hook event and return Codex's hook output.
+
+    Runs in the hook process, or in the runner when its tool relay answers the
+    hook, so both give the same verdicts, retries and fail-closed decisions.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param payload: Decoded hook payload.
+    :param abandoned: Reports whether the hook process is gone; see
+        :func:`~omnigent.native.native_policy_hook.post_evaluate_with_retry`.
+    :returns: Hook output, or ``None`` for "no opinion".
+    """
     from omnigent.native import policy_allow_cache
 
     # Read before the session identity: a session switch picks a new
@@ -128,14 +151,15 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     cache_generation = policy_allow_cache.generation(bridge_dir)
     state = read_bridge_state(bridge_dir)
     if state is None:
-        return 0
+        return None
     session_id = state.session_id
 
-    hook_event = payload.get("hook_event_name", "")
+    raw_event = payload.get("hook_event_name")
+    hook_event = raw_event if isinstance(raw_event, str) else ""
     eval_request = hook_payload_to_evaluation_request(hook_event, payload)
     if eval_request is None:
         # Unrecognized hook event or an mcp__omnigent__* tool (relay-enforced).
-        return 0
+        return None
 
     # Stamp the live model from this session's config.toml (what an in-TUI
     # ``/model`` writes) onto the request so the cost-budget gate evaluates
@@ -145,12 +169,6 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     model = read_codex_config_model(bridge_dir)
     if model:
         context["model"] = model
-
-    def _fail_closed(detail: str | None = None) -> int:
-        out = fail_ask_hook_output(hook_event, detail)
-        if out is not None:
-            sys.stdout.write(json.dumps(out))
-        return 0
 
     # Prefer the relay (non-expiring local token); fall back to direct server
     # call when the relay isn't up yet (first-call race) or not configured.
@@ -166,10 +184,10 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     else:
         config = read_policy_hook_config(bridge_dir)
         if config is None:
-            return 0
+            return None
         ap_server_url = config.get("ap_server_url")
         if not isinstance(ap_server_url, str) or not ap_server_url:
-            return 0
+            return None
         raw_headers = config.get("ap_auth_headers")
         headers = {}
         if isinstance(raw_headers, dict):
@@ -186,12 +204,15 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         _EVALUATE_POLICY_TIMEOUT_S,
         "codex evaluate-policy hook",
         reauth=reauth,
+        abandoned=abandoned,
     )
     if resp is None:
-        return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
+        return fail_ask_hook_output(
+            hook_event, api_error or (reauth.failure_reason if reauth else None)
+        )
     if not resp.content:
         print("omnigent codex evaluate-policy hook: empty Omnigent response", file=sys.stderr)
-        return _fail_closed()
+        return fail_ask_hook_output(hook_event)
 
     try:
         eval_response = resp.json()
@@ -200,16 +221,13 @@ def _main_evaluate_policy(argv: list[str]) -> int:
             "omnigent codex evaluate-policy hook: malformed Omnigent response",
             file=sys.stderr,
         )
-        return _fail_closed()
+        return fail_ask_hook_output(hook_event)
 
     # Through the relay the server evaluated the relay's session, which can
     # trail a session switch.
     if relay is None or relay[2] == session_id:
         policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
-    hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
-    if hook_output is not None:
-        sys.stdout.write(json.dumps(hook_output))
-    return 0
+    return evaluation_response_to_hook_output(hook_event, eval_response)
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

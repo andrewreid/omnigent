@@ -3563,6 +3563,11 @@ def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) 
     """
     Build the shell command codex runs for the policy hook.
 
+    The command posts the payload to the runner's tool relay with curl, which
+    runs the same evaluation without starting Python. Until the relay writes
+    ``tool_relay.env``, without curl, or when curl fails, the same stdin is
+    replayed into the Python hook.
+
     Runs python in isolated mode (``-I``): codex executes hooks with the
     session's workspace as cwd, and ``-m`` would otherwise put that
     workspace first on ``sys.path``. A workspace holding a directory named
@@ -3575,14 +3580,17 @@ def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) 
         via ``--bridge-dir``.
     :param python_executable: Python executable to run, e.g.
         ``"/path/to/python"``. ``None`` uses :data:`sys.executable`.
-    :returns: The shell command, the Python hook behind the allow-cache guard
+    :returns: The shell command, the relay post and Python hook behind the
+        allow-cache guard
         (:func:`omnigent.native.policy_allow_cache.guarded_hook_command`).
         The Python part is shell-escaped, e.g. ``"/path/python -I -m
         omnigent.harnesses.codex_native.hook evaluate-policy --bridge-dir
         /home/u/.omnigent/codex-native/abc"``.
     """
+    from omnigent.native.tool_observer_hook import relay_curl
+
     python = python_executable or sys.executable
-    command = shlex.join(
+    python_command = shlex.join(
         [
             python,
             "-I",
@@ -3592,6 +3600,19 @@ def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) 
             "--bridge-dir",
             str(bridge_dir),
         ]
+    )
+    relay_env = shlex.quote(str(bridge_dir / "tool_relay.env"))
+    command = (
+        "p=$(cat); "
+        f"if [ -r {relay_env} ] && command -v curl >/dev/null 2>&1; then . {relay_env}; "
+        "out=$(printf '%s' \"$p\" | "
+        + relay_curl(
+            "/hook/codex/evaluate-policy",
+            max_time=_POLICY_HOOK_TIMEOUT_SECONDS,
+            options="-sf",
+        )
+        + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
+        f"printf '%s' \"$p\" | {python_command}"
     )
     return policy_allow_cache.guarded_hook_command(bridge_dir, command)
 

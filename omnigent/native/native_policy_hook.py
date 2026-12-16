@@ -755,6 +755,7 @@ def post_evaluate_with_retry(
     hook_label: str,
     reauth: Callable[[], dict[str, str] | None] | None = None,
     absolute_deadline: float | None = None,
+    abandoned: Callable[[], bool] | None = None,
 ) -> tuple[httpx.Response, None] | tuple[None, str]:
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
@@ -809,6 +810,8 @@ def post_evaluate_with_retry(
         held past the floor re-arms the one-shot, so a wait longer than the
         token lifetime survives every lapse.
     :param absolute_deadline: Monotonic harness deadline, never reset by a healthy hold.
+    :param abandoned: Reports whether the hook that asked is gone, checked before
+        each attempt so a runner answering for it stops re-parking its approval.
     :returns: ``(response, error)`` — on success, ``(response, None)``; on
         failure, ``(None, short_error_string)`` describing the last error so
         callers can surface it in the deny/block reason shown to the user.
@@ -827,6 +830,8 @@ def post_evaluate_with_retry(
     # Loopback callbacks cannot traverse an environment-configured proxy.
     trust_env = not is_loopback_url(url)
     while True:
+        if abandoned is not None and abandoned():
+            return None, "hook caller disconnected"
         if absolute_deadline is not None:
             remaining = absolute_deadline - time.monotonic()
             if remaining <= 0:
