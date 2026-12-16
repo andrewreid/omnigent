@@ -7670,16 +7670,23 @@ def _serve_host_until_exit(
     # holds the launch token, so no launcher injects anything provider-specific.
     # All of it is best-effort and a no-op outside a managed sandbox.
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
+    from omnigent.host.claude_credential import configure_host_chatgpt, configure_host_claude
     from omnigent.host.databricks_credential import configure_host_databricks
 
     # Overlaps the zygote's runner-graph import with the broker round trips below.
     zygote = _prestart_runner_zygote()
-    # The host cannot dial until both brokers answer, so the GitHub request is in
-    # flight while the Databricks one runs here.
+    # The host cannot dial until every broker answers, so the GitHub request is in
+    # flight while the others run here.
     finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, identity.host_id)
+    # Claude: export the owner's `claude setup-token` token, which runner spawns
+    # forward to every Claude harness as CLAUDE_CODE_OAUTH_TOKEN.
+    configure_host_claude(server_url, identity.host_id)
+    # ChatGPT: note whether the owner connected one, so codex reads ready here; the
+    # runner fetches the token itself and keeps it in memory.
+    configure_host_chatgpt(server_url, identity.host_id)
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
     finish_github_setup()
