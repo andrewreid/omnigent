@@ -2805,7 +2805,8 @@ class ConversationStore(ABC):
         :returns: A page of members in a stable order, or ``None`` when the
             store has no such read for this tree; the roll-up then lists full
             rows with :meth:`list_conversations`. The default returns ``None``.
-        :raises StaleCursorError: If *after* is no longer in the tree.
+        :raises StaleCursorError: If the store's cursor can go stale and *after* is
+            no longer in the tree; the roll-up then restarts the walk.
         """
         return None
 

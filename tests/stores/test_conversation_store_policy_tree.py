@@ -1,5 +1,6 @@
-"""``SqlAlchemyConversationStore.list_spawn_tree_for_policy_page``: the spawn-tree read
-policy-engine builds make, with full rows only for the members they read fields from."""
+"""``SqlAlchemyConversationStore``'s spawn-tree walk: ``list_spawn_tree_for_policy_page``,
+which policy-engine builds read with full rows only for the members they read fields from,
+and ``list_spawn_tree_usage_page``, the same walk with none, which the usage roll-up reads."""
 
 from __future__ import annotations
 
@@ -102,6 +103,47 @@ def test_policy_tree_page_pages_by_id(tmp_path: Path, split: bool) -> None:
     assert [r.id for r in paged] == [r.id for r in whole]
 
 
+@pytest.mark.parametrize(("limit", "pages"), [(100, 1), (3, 3)], ids=["one-page", "paged"])
+@_SPLIT
+def test_usage_page_holds_the_tree_listings_members(
+    tmp_path: Path, split: bool, limit: int, pages: int
+) -> None:
+    """The roll-up's pages cover the full listing, each member's whole usage included."""
+    store = _store(tmp_path, split)
+    tree = _tree(store)
+    root = tree["root"]
+    by_model = {"model-a": {"total_cost_usd": 1.0}, "model-b": {"input_tokens": 7}}
+    store.set_session_usage(tree["archived"].id, {"total_cost_usd": 1.0, "by_model": by_model})
+    unused = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    # An archived root must still list: its tree's spend counts.
+    store.update_conversation(root.id, archived=True)
+    listing = store.list_conversations(
+        kind=None, root_conversation_id=root.id, include_archived=True, limit=100
+    ).data
+
+    rows: list[SpawnTreeUsage] = []
+    after = None
+    read = 0
+    while True:
+        page = store.list_spawn_tree_usage_page(root.id, limit=limit, after=after)
+        assert page is not None
+        read += 1
+        rows.extend(page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    assert read == pages
+    assert all(type(row) is SpawnTreeUsage for row in rows)
+    assert sorted(rows, key=lambda row: row.id) == sorted(
+        (SpawnTreeUsage(c.id, c.parent_conversation_id, c.session_usage) for c in listing),
+        key=lambda row: row.id,
+    )
+    usage = {row.id: row.session_usage for row in rows}
+    assert usage[tree["archived"].id]["by_model"] == by_model
+    assert usage[unused.id] == {}
+
+
 def test_policy_tree_page_maps_public_ids(db_uri: str) -> None:
     """Stores that map ids return public ids for members, parents and cursors."""
 
@@ -162,15 +204,17 @@ def test_policy_tree_page_serves_a_subclass_only_once_it_opts_in(db_uri: str) ->
                 store.list_spawn_tree_for_policy_page(
                     root.id, full_row_ids=frozenset(), limit=100
                 ),
+                store.list_spawn_tree_usage_page(root.id, limit=100),
                 len(statements),
             )
         finally:
             event.remove(store._conv_engine, "before_cursor_execute", capture)
 
-    assert answers["Inherits"] == (None, 0)
-    assert answers["InheritsTheOptIn"] == (None, 0)
-    page, _ = answers["OptsIn"]
+    assert answers["Inherits"] == (None, None, 0)
+    assert answers["InheritsTheOptIn"] == (None, None, 0)
+    page, usage_page, _ = answers["OptsIn"]
     assert page is not None and len(page.data) == 7
+    assert usage_page is not None and usage_page.data == page.data
 
 
 @_SPLIT
